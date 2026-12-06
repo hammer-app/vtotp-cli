@@ -126,7 +126,7 @@ vtotp init
 ```powershell
 # 保存先パス・表示言語を引数で直接指定する場合（-k / --key、-l / --lang、対話プロンプトなし）
 vtotp init --key "C:\Users\<user>\OneDrive\個人用 Vault\master.key" -l ja
-vtotp init -k "D:\USB\master.key" -l en
+vtotp init -k "C:\Users\<user>\.vtotp\master.key" -l en
 ```
 
 <!-- Note -->
@@ -135,7 +135,7 @@ vtotp init -k "D:\USB\master.key" -l en
 
 <!-- Warning -->
 > **Warning（外部メディア（FAT32 / exFAT 等）への保存時の注意事項）**\
-> FAT32 / exFAT では OS のアクセス権（Windows DACL や POSIX パーミッション）が保持されません。外部メディアへ配置する場合は物理的な管理やボリューム暗号化（BitLocker 等）を併用してください。
+> FAT32 / exFAT では OS のアクセス権（Windows DACL や POSIX パーミッション）が保持されません。Windows 環境では保護 DACL の付与・検証を必須とするため、FAT32 / exFAT 等の ACL 非対応ファイルシステム上へ直接 `init` / `rekey` で鍵ファイルを生成することはできません（NTFS / ReFS 上で生成した鍵ファイルをコピーして `--key` や `VTOTP_KEY_PATH` 等で指定して利用する必要があります）。外部メディアへ配置する場合は、物理的な管理やボリューム暗号化（BitLocker 等）を併用してください。
 
 ### 2. サービスの登録 (`add`)
 
@@ -302,7 +302,7 @@ vtotp config
   - ※ 同一ユーザーアカウントで動作する別プロセスや、OS の管理・セッションに結び付く特権アカウント（`SYSTEM`、`Administrators`、`OWNER RIGHTS`、現在のログオンセッション SID）は、Windows の DACL による遮断対象ではありません。
 - **Linux / macOS 環境（POSIX パーミッション）**:
   - `tempfile.mkstemp` による排他的な一時ファイル生成と `chmod 0600`（所有者のみ読み書き可能）を適用して保護します。
-- **外部メディア（FAT32 / exFAT 等）の扱い**: OS のアクセス権を保持しないファイルシステムやポータブル運用を考慮し、通常の読み込み時にはアクセス権の検証・強制を行いません（外部メディアでは物理的な管理やボリューム暗号化との併用を推奨します）。
+- **外部メディア（FAT32 / exFAT 等）の扱い**: Windows 環境では保護 DACL の付与・再検証が必須となるため、ACL 非対応の FAT32 / exFAT 上へ直接 `init` / `rekey` で鍵を生成することはできません。一方、ポータブル運用を考慮して通常の鍵読み込み時にはアクセス権の検証・強制を行わないため、NTFS / ReFS 上で生成した鍵ファイルを外部メディアへコピーして利用することは可能です（物理的な管理やボリューム暗号化との併用を推奨します）。
 
 ---
 

@@ -592,12 +592,33 @@ class TestProtectedSddl:
 
     @pytest.mark.parametrize(
         "sid",
-        ["", "WD", "S-1", "S-1-5-21-1)(A;;FA;;;WD", "S-1-5-18\n", " S-1-5-18"],
+        [
+            "",
+            "WD",
+            "S-1",
+            "S-1-5-21-1)(A;;FA;;;WD",
+            "S-1-5-18\n",
+            " S-1-5-18",
+            "S-1-5-21-１２３-4",
+            "S-1-５-18",
+            "S-1-5-21-٣-4",
+        ],
     )
     def test_rejects_malformed_sid(self, sid: str) -> None:
-        """S-1-... 形式でない SID は SDDL へ埋め込まず ProtectedDaclError とすることを確認する。"""
+        """S-1-... 形式でない SID は SDDL へ埋め込まず ProtectedDaclError とすることを確認する。
+
+        全角数字・アラビア・インド数字などの Unicode 数字（Python の ``\\d`` には
+        一致する）も拒否し、ASCII 数字だけを受け入れることを含む。
+        """
         with pytest.raises(win.ProtectedDaclError):
             win.protected_sddl(sid)
+
+    @pytest.mark.parametrize(
+        "sid", ["S-1-5-18", "S-1-5-32-544", "S-1-5-21-1004336348-1177238915-1001"]
+    )
+    def test_accepts_ascii_digit_sid(self, sid: str) -> None:
+        """ASCII 数字だけからなる正規の SID は SDDL へ埋め込まれることを確認する。"""
+        assert win.protected_sddl(sid) == f"D:P(A;;FA;;;{sid})"
 
     def test_converts_sddl_with_revision_1(self) -> None:
         """SDDL_REVISION_1 で変換し、作成された記述子を返すことを確認する。"""

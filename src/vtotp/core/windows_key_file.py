@@ -75,7 +75,8 @@ _RANDOM_NAME_BYTES: int = 8
 _INVALID_HANDLE_VALUE: int | None = ctypes.c_void_p(-1).value
 
 #: SDDL へ埋め込む SID 文字列の形式（`S-1-<権限>-<副権限>...`）。
-_SID_PATTERN: re.Pattern[str] = re.compile(r"S-1-\d+(?:-\d+)+")
+#: `\d` は全角数字などの Unicode 数字にも一致するため、ASCII 数字に限定する。
+_SID_PATTERN: re.Pattern[str] = re.compile(r"S-1-[0-9]+(?:-[0-9]+)+")
 
 #: SID を照合する許可 ACE 種別（通常形式の `ACCESS_ALLOWED_ACE` のみ。SID が
 #: ヘッダーとアクセスマスクの直後に続く）。CALLBACK・OBJECT 形式など、これ以外の
