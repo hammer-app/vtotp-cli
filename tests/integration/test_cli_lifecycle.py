@@ -12,12 +12,17 @@ from __future__ import annotations
 import base64
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import pytest
+
+from vtotp.__main__ import main
+from vtotp.cli import handler as handler_module
+from vtotp.core.key_manager import KeyManager
 
 #: サブプロセス1回あたりのタイムアウト秒数。
 _SUBPROCESS_TIMEOUT_SECONDS = 30
@@ -33,6 +38,7 @@ def _run_cli(
     extra_env: dict[str, str] | None = None,
     force_lang: str | None = "en",
     stdin_text: str = "",
+    umask: int = -1,
 ) -> subprocess.CompletedProcess[str]:
     """``python -m vtotp`` をサブプロセスとして実行し、結果を返す。
 
@@ -53,6 +59,9 @@ def _run_cli(
     ``add --stdin`` でシークレットを渡す場合は ``stdin_text`` を指定する。
     それ以外は、プロンプトが誤って発生した場合にサブプロセスが無限に
     待機しないよう、標準入力には空文字列を渡す（即座にEOFとして扱われる）。
+
+    ``umask`` を指定すると、サブプロセスをそのumaskで起動する（POSIXのみ。
+    既定値 ``-1`` は親プロセスのumaskを引き継ぐ）。
     """
     env = os.environ.copy()
     env["HOME"] = str(home_dir)
@@ -75,6 +84,7 @@ def _run_cli(
         encoding="utf-8",
         input=stdin_text,
         timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+        umask=umask,
     )
 
 
@@ -249,6 +259,187 @@ class TestRekeyGenerationLimit:
         result = _run_cli(["generate", "github", "--key", str(key_path)], home_dir)
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip().isdigit()
+
+
+def _file_mode(path: Path) -> int:
+    """``path`` の実パーミッション（``stat.S_IMODE``）を返す。"""
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.fixture
+def in_process_cli(home_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """``vtotp.__main__.main`` をプロセス内で実行するための環境を整える。
+
+    鍵保存処理へ観測・障害注入用の差し替えを行うためにプロセス内で実行する。
+    ``CliHandler`` の既定の config.json パス（``handler.DEFAULT_CONFIG_PATH``）は
+    モジュール読み込み時に実際のホームディレクトリから確定済みのため、``HOME``
+    の差し替えだけでは隔離されない。そこで既定パス自体を隔離ディレクトリへ
+    差し替える（既定の暗号化データの配置先はその親ディレクトリに従う）。
+    あわせて言語を英語に固定し、``VTOTP_KEY_PATH`` を除去する。umask を
+    ``0o000`` にして、鍵ファイルの権限が umask に依存せず 0600 になることを
+    検証できるようにする（終了時に復元）。
+    """
+    isolated_config_dir = home_dir / ".vtotp"
+    monkeypatch.setattr(handler_module, "DEFAULT_CONFIG_DIR", isolated_config_dir)
+    monkeypatch.setattr(
+        handler_module, "DEFAULT_CONFIG_PATH", isolated_config_dir / "config.json"
+    )
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("VTOTP_LANG", "en")
+    monkeypatch.delenv("VTOTP_KEY_PATH", raising=False)
+    previous_umask = os.umask(0o000)
+    try:
+        yield
+    finally:
+        os.umask(previous_umask)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file permission test")
+class TestPosixKeyFilePermissions:
+    """Linux / macOS で一時・最終鍵ファイルが実ファイルとして 0600 になることを検証する。
+
+    DESIGN.md 16章（Integration Test）の「一時・最終鍵ファイルの0600、init/rekey、
+    原子配置と失敗時の後片付け」に対応する。umask を ``0o000`` にした状態で
+    実行し、権限が umask に依存しないことも確認する。
+    """
+
+    def test_init_creates_key_file_with_owner_only_mode(
+        self, home_dir: Path, tmp_path: Path
+    ) -> None:
+        """``init`` で生成された鍵ファイルの実パーミッションが 0600 であることを確認する。"""
+        key_dir = tmp_path / "keys"
+        key_path = key_dir / "master.key"
+
+        result = _run_cli(["init", "--key", str(key_path)], home_dir, umask=0o000)
+        assert result.returncode == 0, result.stderr
+
+        assert _file_mode(key_path) == 0o600
+        assert sorted(p.name for p in key_dir.iterdir()) == ["master.key"]
+
+    def test_rekey_keeps_new_and_rotated_key_files_owner_only(
+        self, home_dir: Path, tmp_path: Path
+    ) -> None:
+        """``rekey`` 後の新鍵と退避された旧鍵（``.1``）がいずれも 0600 であることを確認する。"""
+        key_dir = tmp_path / "keys"
+        key_path = key_dir / "master.key"
+        result = _run_cli(["init", "--key", str(key_path)], home_dir, umask=0o000)
+        assert result.returncode == 0, result.stderr
+        old_key_bytes = key_path.read_bytes()
+
+        result = _run_cli(["rekey", "--key", str(key_path)], home_dir, umask=0o000)
+        assert result.returncode == 0, result.stderr
+
+        backup_key_path = Path(f"{key_path}.1")
+        assert backup_key_path.read_bytes() == old_key_bytes
+        assert key_path.read_bytes() != old_key_bytes
+        assert _file_mode(key_path) == 0o600
+        assert _file_mode(backup_key_path) == 0o600
+        assert sorted(p.name for p in key_dir.iterdir()) == [
+            "master.key",
+            "master.key.1",
+        ]
+
+    @pytest.mark.usefixtures("in_process_cli")
+    @pytest.mark.parametrize("command", ["init", "rekey"])
+    def test_temp_key_file_is_owner_only_before_placement(
+        self,
+        home_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        command: str,
+    ) -> None:
+        """配置（``os.replace``）直前の一時鍵ファイルが、鍵を書き込んだ状態で
+        既に 0600 であり、配置後には残らないことを実ファイルで確認する。
+
+        config.json と暗号化データが隔離ディレクトリ側に作成されること（実際の
+        ホームディレクトリへ書き込まないこと）もあわせて確認する。
+        """
+        key_dir = tmp_path / "keys"
+        key_path = key_dir / "master.key"
+        if command == "rekey":
+            assert main(["init", "--key", str(key_path), "-l", "en"]) == 0
+
+        observed: list[tuple[Path, int, int]] = []
+        original_place = KeyManager._place_key_file
+
+        def observing_place(
+            manager: KeyManager, temp_path: Path, path: Path, *, rotate: bool
+        ) -> None:
+            observed.append(
+                (temp_path, _file_mode(temp_path), temp_path.stat().st_size)
+            )
+            original_place(manager, temp_path, path, rotate=rotate)
+
+        monkeypatch.setattr(KeyManager, "_place_key_file", observing_place)
+
+        assert main([command, "--key", str(key_path), "-l", "en"]) == 0
+
+        [(temp_path, temp_mode, temp_size)] = observed
+        assert temp_path.parent == key_dir
+        assert temp_mode == 0o600
+        assert temp_size == KeyManager.KEY_SIZE_BYTES
+        assert not temp_path.exists()
+        assert _file_mode(key_path) == 0o600
+
+        isolated_config_dir = home_dir / ".vtotp"
+        saved_config = json.loads(
+            (isolated_config_dir / "config.json").read_text(encoding="utf-8")
+        )
+        assert saved_config["key_path"] == str(key_path)
+        assert (isolated_config_dir / "vtotp-secrets.enc").is_file()
+
+    @pytest.mark.usefixtures("in_process_cli")
+    @pytest.mark.parametrize("command", ["init", "rekey"])
+    def test_placement_failure_removes_temp_key_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        command: str,
+    ) -> None:
+        """配置に失敗した場合、終了コード1で停止し、一時鍵ファイルが残らず、
+        既存の鍵・世代ファイルも変更されないことを実ファイルで確認する。
+        """
+        key_dir = tmp_path / "keys"
+        key_path = key_dir / "master.key"
+        existing_key: bytes | None = None
+        if command == "rekey":
+            assert main(["init", "--key", str(key_path), "-l", "en"]) == 0
+            existing_key = key_path.read_bytes()
+        else:
+            key_dir.mkdir()
+        capsys.readouterr()
+
+        observed_temp_paths: list[Path] = []
+
+        def failing_place(
+            manager: KeyManager, temp_path: Path, path: Path, *, rotate: bool
+        ) -> None:
+            assert _file_mode(temp_path) == 0o600
+            observed_temp_paths.append(temp_path)
+            raise OSError("injected placement failure")
+
+        monkeypatch.setattr(KeyManager, "_place_key_file", failing_place)
+
+        assert main([command, "--key", str(key_path), "-l", "en"]) == 1
+
+        [temp_path] = observed_temp_paths
+        assert not temp_path.exists()
+        if existing_key is None:
+            assert list(key_dir.iterdir()) == []
+        else:
+            assert key_path.read_bytes() == existing_key
+            assert _file_mode(key_path) == 0o600
+            assert sorted(p.name for p in key_dir.iterdir()) == ["master.key"]
+
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert str(key_path) in captured.err
+        assert temp_path.name not in captured.err
+        assert "injected placement failure" not in captured.err
+        assert "Traceback" not in captured.err
+        if existing_key is not None:
+            assert existing_key.hex() not in captured.err
 
 
 class TestArgumentAndEnvironmentIntegration:

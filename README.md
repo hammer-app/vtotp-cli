@@ -26,9 +26,6 @@ Windows 環境での実用性と堅牢性を重視して設計された、高セ
 - **耐タンパー性の高いネイティブバイナリ**: 配布用バイナリは、従来の Python バイトコード同梱方式ではなく **Nuitka による C 言語トランスパイル・ネイティブコンパイル方式** でビルドされています。ソースコードを C 言語相当の中間コードへ変換した上でネイティブ機械語へコンパイルするため、一般的な Python バイトコードデコンパイラによる復元が困難で、高い耐タンパー性・リバースエンジニアリング耐性（難読化）を備えています。
 - **Microsoft Store / winget 公式配布対応**: Windows 11 のスマートアプリコントロール（SAC）や SmartScreen の未署名警告を根本的に回避する、ストア自動コード署名済み MSIX パッケージを提供。Windows の実行エイリアス（`AppExecutionAlias`）に対応しており、環境変数（PATH）を手動設定することなく、インストール直後からターミナル上で `vtotp` コマンドが透過的に利用可能です。
 
-  > **Note**
-  > 現在 Microsoft Store への申請・審査準備中です。審査通過後に本コマンド（winget）およびストア経由でのインストールが利用可能となります。
-
 ---
 
 ## 動作環境
@@ -129,8 +126,16 @@ vtotp init
 ```powershell
 # 保存先パス・表示言語を引数で直接指定する場合（-k / --key、-l / --lang、対話プロンプトなし）
 vtotp init --key "C:\Users\<user>\OneDrive\個人用 Vault\master.key" -l ja
-vtotp init -k "D:\USB\master.key" -l en
+vtotp init -k "C:\Users\<user>\.vtotp\master.key" -l en
 ```
+
+<!-- Note -->
+> **Note**: 鍵ファイルの配置場所に関する推奨事項\
+> マスターキーファイルは、安全な場所（実行ユーザー専用のディレクトリ、OneDrive Personal Vault 等）へ配置することを推奨します。
+
+<!-- Warning -->
+> **Warning（外部メディア（FAT32 / exFAT 等）への保存時の注意事項）**\
+> FAT32 / exFAT では OS のアクセス権（Windows DACL や POSIX パーミッション）が保持されません。Windows 環境では保護 DACL の付与・検証を必須とするため、FAT32 / exFAT 等の ACL 非対応ファイルシステム上へ直接 `init` / `rekey` で鍵ファイルを生成することはできません（NTFS / ReFS 上で生成した鍵ファイルをコピーして `--key` や `VTOTP_KEY_PATH` 等で指定して利用する必要があります）。外部メディアへ配置する場合は、物理的な管理やボリューム暗号化（BitLocker 等）を併用してください。
 
 ### 2. サービスの登録 (`add`)
 
@@ -282,6 +287,22 @@ vtotp config set language en
 ```powershell
 vtotp config
 ```
+
+---
+
+## セキュリティと鍵管理の運用注意事項
+
+### OS 別の鍵ファイルアクセス権保護モデル
+
+鍵ファイルの生成・更新（`init` / `rekey`）時、vtotp は各 OS のアクセス権モデルに即して実行ユーザー排他の保護を適用します。Windows の DACL と Linux / macOS の POSIX パーミッションは異なる仕組みであり、それぞれの環境に応じた保護を行います。
+
+- **Windows 環境（保護 DACL + 書き込み前再検証）**:
+  - Win32 API の `CreateFileW` と SDDL を用い、一時ファイルの**生成時点から**親フォルダからの権限継承を遮断したカレントユーザー排他の保護 DACL を付与します（ファイル作成から権限設定までの時間差による先行読み取りリスクを排除）。
+  - さらに、鍵データを書き込む前に作成済みハンドルの DACL を再検証（保護状態 `SE_DACL_PROTECTED` および許可アカウント照合）する多層防御を備えています。
+  - ※ 同一ユーザーアカウントで動作する別プロセスや、OS の管理・セッションに結び付く特権アカウント（`SYSTEM`、`Administrators`、`OWNER RIGHTS`、現在のログオンセッション SID）は、Windows の DACL による遮断対象ではありません。
+- **Linux / macOS 環境（POSIX パーミッション）**:
+  - `tempfile.mkstemp` による排他的な一時ファイル生成と `chmod 0600`（所有者のみ読み書き可能）を適用して保護します。
+- **外部メディア（FAT32 / exFAT 等）の扱い**: Windows 環境では保護 DACL の付与・再検証が必須となるため、ACL 非対応の FAT32 / exFAT 上へ直接 `init` / `rekey` で鍵を生成することはできません。一方、ポータブル運用を考慮して通常の鍵読み込み時にはアクセス権の検証・強制を行わないため、NTFS / ReFS 上で生成した鍵ファイルを外部メディアへコピーして利用することは可能です（物理的な管理やボリューム暗号化との併用を推奨します）。
 
 ---
 

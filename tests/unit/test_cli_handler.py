@@ -13,7 +13,9 @@ from typing import Callable
 
 import pytest
 
+from vtotp.cli import formatter
 from vtotp.cli.handler import CliHandler, ENV_KEY_PATH_VARIABLE
+from vtotp.core import windows_key_file
 from vtotp.core.key_manager import KeyManager
 from vtotp.core.secure_storage import SecureStorage
 from vtotp.domain.exceptions import CommandParseError
@@ -569,8 +571,9 @@ class TestInitCommand:
         def _raise_os_error(*args: object, **kwargs: object) -> None:
             raise OSError("simulated permission failure")
 
+        # Unix系は chmod、Windows は保護 DACL 用のユーザー SID 取得を失敗させる。
         monkeypatch.setattr(os, "chmod", _raise_os_error)
-        monkeypatch.setattr("subprocess.run", _raise_os_error)
+        monkeypatch.setattr(windows_key_file, "current_user_sid", _raise_os_error)
 
         key_dir = tmp_path / "vault"
         key_path = key_dir / "master.key"
@@ -583,6 +586,49 @@ class TestInitCommand:
         assert "Failed to restrict access to the key file" in stderr.getvalue()
         assert "Traceback" not in stderr.getvalue()
         assert list(key_dir.iterdir()) == []
+
+    def test_leftover_temp_key_file_is_reported_as_warning(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        tmp_path: Path,
+        stdout: io.StringIO,
+        stderr: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """鍵の配置と一時ファイルの削除がともに失敗した場合、元のエラーで終了しつつ、
+        残存した一時ファイルのパスだけを警告し、OS のエラー詳細を出さないことを確認する。
+        """
+        real_replace = os.replace
+        real_unlink = Path.unlink
+
+        def _replace(source: Path, destination: Path) -> None:
+            if str(source).endswith(".tmp"):
+                raise OSError("SENTINEL-REPLACE")
+            real_replace(source, destination)
+
+        def _unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name.endswith(".tmp"):
+                raise OSError("SENTINEL-UNLINK")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(os, "replace", _replace)
+        monkeypatch.setattr(Path, "unlink", _unlink)
+        key_dir = tmp_path / "vault"
+        key_path = key_dir / "master.key"
+
+        exit_code = handler_factory().run(["init", "--key", str(key_path)])
+
+        assert exit_code == 1
+        assert stdout.getvalue() == ""
+        (leftover,) = key_dir.iterdir()
+        output = stderr.getvalue()
+        assert (
+            f"Warning: Could not remove a temporary key file. "
+            f"Delete it manually: {leftover}"
+        ) in output
+        assert f"Failed to save the key file: {key_path}" in output
+        assert "SENTINEL" not in output
+        assert "Traceback" not in output
 
     def test_unexpected_os_error_outside_key_storage_falls_back_to_exit_code_1(
         self,
@@ -1726,7 +1772,7 @@ class TestRekeyCommand:
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "chmod", _raise_os_error)
-            patch.setattr("subprocess.run", _raise_os_error)
+            patch.setattr(windows_key_file, "current_user_sid", _raise_os_error)
             exit_code = handler_factory().run(["rekey", "--key", str(key_path)])
 
         assert exit_code == 1
@@ -1752,6 +1798,71 @@ class TestRekeyCommand:
         accepted_handler = handler_factory(["y"])
         exit_code = accepted_handler.run(["rekey", "--key", str(key_path)])
         assert exit_code == 0
+
+    @pytest.mark.parametrize(
+        "notification_error",
+        [
+            BrokenPipeError("SENTINEL-NOTIFY"),
+            ValueError("I/O operation on closed file"),
+        ],
+        ids=["broken-pipe", "closed-stream"],
+    )
+    def test_rekey_reencrypts_data_even_if_leftover_warning_cannot_be_written(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        initialized_handler: tuple[CliHandler, Path],
+        stdout: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+        notification_error: Exception,
+    ) -> None:
+        """新鍵の配置後に退避ファイルの削除と残存警告の出力がともに失敗しても、
+        rekeyが暗号化データの再暗号化まで完了し、新鍵でデータを読み出せることを確認する。
+        """
+        _, key_path = initialized_handler
+        handler_factory(stdin="JBSWY3DPEHPK3PXP\n").run(
+            ["add", "github", "--key", str(key_path), "--stdin"]
+        )
+        old_key_bytes = key_path.read_bytes()
+        for generation in (1, 2, 3):
+            Path(f"{key_path}.{generation}").write_bytes(bytes([generation]) * 32)
+
+        real_unlink = Path.unlink
+        real_write_warning = formatter.write_warning
+        attempted_warnings: list[str] = []
+
+        def _unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name.endswith(".old"):
+                raise OSError("SENTINEL-UNLINK")
+            real_unlink(self, missing_ok=missing_ok)
+
+        def _write_warning(
+            key: MsgKey,
+            language: str,
+            *,
+            stream: io.StringIO | None = None,
+            **context: str,
+        ) -> None:
+            if key is MsgKey.KEY_TEMP_FILE_LEFTOVER:
+                attempted_warnings.append(context["path"])
+                raise notification_error
+            real_write_warning(key, language, stream=stream, **context)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", _unlink)
+            patch.setattr(formatter, "write_warning", _write_warning)
+            exit_code = handler_factory(["y"]).run(["rekey", "--key", str(key_path)])
+
+        assert exit_code == 0
+        assert len(attempted_warnings) == 1
+        assert attempted_warnings[0].endswith(".old")
+        assert key_path.read_bytes() != old_key_bytes
+        assert Path(f"{key_path}.1").read_bytes() == old_key_bytes
+
+        stdout.truncate(0)
+        stdout.seek(0)
+        list_exit_code = handler_factory().run(["list", "--key", str(key_path)])
+        assert list_exit_code == 0
+        assert "github" in stdout.getvalue()
 
     def test_rekey_output_does_not_leak_key_bytes(
         self,
