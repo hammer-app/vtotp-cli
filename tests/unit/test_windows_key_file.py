@@ -1041,8 +1041,45 @@ class TestCreateProtectedTempFile:
         assert list(tmp_path.iterdir()) == []
 
 
+#: SDDL の ACE（`(種別;フラグ;権利;オブジェクトGUID;継承GUID;SID)`）の SID 欄。
+_ACE_TRUSTEE = re.compile(r"(\((?:[^;()]*;){5})([^;()]+)\)")
+
+
+def _canonical_sid(trustee: str) -> str:
+    """SDDL の SID 別名（`LA`・`SY` 等）または SID 文字列を `S-1-...` 形式へ正規化する（Windows 専用）。"""
+    advapi32 = win._load_windows_library("advapi32")
+    kernel32 = win._load_windows_library("kernel32")
+    advapi32.ConvertStringSidToSidW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertStringSidToSidW.restype = ctypes.c_int
+    win._configure_sid_conversion(advapi32, kernel32)
+    sid = ctypes.c_void_p()
+    if not advapi32.ConvertStringSidToSidW(trustee, ctypes.byref(sid)):
+        raise OSError(f"ConvertStringSidToSidW failed: {trustee}")
+    try:
+        return win._sid_to_string(advapi32, kernel32, sid.value)
+    finally:
+        kernel32.LocalFree(sid)
+
+
+def _normalize_sddl_trustees(sddl: str) -> str:
+    """SDDL 内の各 ACE の SID 欄を `S-1-...` 形式へ正規化する（Windows 専用）。
+
+    SDDL への変換では、組み込み Administrator（RID 500）が `LA` のように
+    別名で表記されることがあるため、比較前に表記を揃える。
+    """
+    return _ACE_TRUSTEE.sub(
+        lambda match: f"{match.group(1)}{_canonical_sid(match.group(2))})", sddl
+    )
+
+
 def _real_sddl_of(path: Path) -> str:
-    """icacls /save でファイルの DACL を SDDL として取得する（Windows 専用）。"""
+    """icacls /save でファイルの DACL を SDDL として取得する（Windows 専用）。
+
+    ACE の SID 欄は :func:`_normalize_sddl_trustees` で `S-1-...` 形式に揃える。
+    """
     saved = path.with_name(path.name + ".acl")
     subprocess.run(
         [_system32_tool("icacls.exe"), str(path), "/save", str(saved)],
@@ -1050,9 +1087,31 @@ def _real_sddl_of(path: Path) -> str:
         capture_output=True,
     )
     try:
-        return saved.read_bytes().decode("utf-16-le").splitlines()[1]
+        sddl = saved.read_bytes().decode("utf-16-le").splitlines()[1]
     finally:
         saved.unlink()
+    return _normalize_sddl_trustees(sddl)
+
+
+@windows_only
+class TestSddlTrusteeNormalization:
+    """テスト用ヘルパー :func:`_normalize_sddl_trustees` の検証（Windows 専用）。"""
+
+    def test_resolves_well_known_aliases_to_sid_strings(self) -> None:
+        """`SY`・`BA`・`WD` などの別名を `S-1-...` 形式へ変換することを確認する。"""
+        assert _normalize_sddl_trustees(
+            "D:P(A;;FA;;;SY)(A;OICI;FA;;;BA)(A;ID;FA;;;WD)"
+        ) == ("D:P(A;;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;ID;FA;;;S-1-1-0)")
+
+    def test_resolves_builtin_administrator_alias(self) -> None:
+        """組み込み Administrator の別名 `LA` を、マシン SID + RID 500 へ変換することを確認する。"""
+        normalized = _normalize_sddl_trustees("D:P(A;;FA;;;LA)")
+        assert re.fullmatch(r"D:P\(A;;FA;;;S-1-5-21-\d+-\d+-\d+-500\)", normalized)
+
+    def test_keeps_sid_strings_unchanged(self) -> None:
+        """既に `S-1-...` 形式の SID はそのままであることを確認する。"""
+        sddl = f"D:P(A;;FA;;;{_whoami_user_sid()})"
+        assert _normalize_sddl_trustees(sddl) == sddl
 
 
 @windows_only
@@ -1085,7 +1144,7 @@ class TestRealWindowsCreation:
         control = vault / "control.txt"
         control.write_bytes(b"")
         # 対照: 通常作成したファイルは Everyone の ACE を継承する（前提の確認）。
-        assert "(A;ID;FA;;;WD)" in _real_sddl_of(control)
+        assert "(A;ID;FA;;;S-1-1-0)" in _real_sddl_of(control)
 
         observed: list[list[str]] = []
         sizes: list[int] = []

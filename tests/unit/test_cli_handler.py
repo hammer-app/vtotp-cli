@@ -13,6 +13,7 @@ from typing import Callable
 
 import pytest
 
+from vtotp.cli import formatter
 from vtotp.cli.handler import CliHandler, ENV_KEY_PATH_VARIABLE
 from vtotp.core import windows_key_file
 from vtotp.core.key_manager import KeyManager
@@ -1797,6 +1798,71 @@ class TestRekeyCommand:
         accepted_handler = handler_factory(["y"])
         exit_code = accepted_handler.run(["rekey", "--key", str(key_path)])
         assert exit_code == 0
+
+    @pytest.mark.parametrize(
+        "notification_error",
+        [
+            BrokenPipeError("SENTINEL-NOTIFY"),
+            ValueError("I/O operation on closed file"),
+        ],
+        ids=["broken-pipe", "closed-stream"],
+    )
+    def test_rekey_reencrypts_data_even_if_leftover_warning_cannot_be_written(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        initialized_handler: tuple[CliHandler, Path],
+        stdout: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+        notification_error: Exception,
+    ) -> None:
+        """新鍵の配置後に退避ファイルの削除と残存警告の出力がともに失敗しても、
+        rekeyが暗号化データの再暗号化まで完了し、新鍵でデータを読み出せることを確認する。
+        """
+        _, key_path = initialized_handler
+        handler_factory(stdin="JBSWY3DPEHPK3PXP\n").run(
+            ["add", "github", "--key", str(key_path), "--stdin"]
+        )
+        old_key_bytes = key_path.read_bytes()
+        for generation in (1, 2, 3):
+            Path(f"{key_path}.{generation}").write_bytes(bytes([generation]) * 32)
+
+        real_unlink = Path.unlink
+        real_write_warning = formatter.write_warning
+        attempted_warnings: list[str] = []
+
+        def _unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name.endswith(".old"):
+                raise OSError("SENTINEL-UNLINK")
+            real_unlink(self, missing_ok=missing_ok)
+
+        def _write_warning(
+            key: MsgKey,
+            language: str,
+            *,
+            stream: io.StringIO | None = None,
+            **context: str,
+        ) -> None:
+            if key is MsgKey.KEY_TEMP_FILE_LEFTOVER:
+                attempted_warnings.append(context["path"])
+                raise notification_error
+            real_write_warning(key, language, stream=stream, **context)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", _unlink)
+            patch.setattr(formatter, "write_warning", _write_warning)
+            exit_code = handler_factory(["y"]).run(["rekey", "--key", str(key_path)])
+
+        assert exit_code == 0
+        assert len(attempted_warnings) == 1
+        assert attempted_warnings[0].endswith(".old")
+        assert key_path.read_bytes() != old_key_bytes
+        assert Path(f"{key_path}.1").read_bytes() == old_key_bytes
+
+        stdout.truncate(0)
+        stdout.seek(0)
+        list_exit_code = handler_factory().run(["list", "--key", str(key_path)])
+        assert list_exit_code == 0
+        assert "github" in stdout.getvalue()
 
     def test_rekey_output_does_not_leak_key_bytes(
         self,

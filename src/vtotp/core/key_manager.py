@@ -393,9 +393,16 @@ class KeyManager:
         `on_cleanup_failure` へ渡して利用者へ通知する（OS のエラー詳細や鍵の
         内容は渡さない）。いずれのファイルも鍵の書き込み前に実行ユーザー専用の
         権限が設定済みである。
+
+        通知自体の失敗（stderr が閉じている・パイプが切断されている等）も
+        送出しない。新鍵の配置後に呼ばれる場合、ここで例外が抜けると呼び出し元
+        （`rekey`）が暗号化データの再暗号化を行わず、配置済みの新鍵と暗号化
+        データの対応が崩れるためである。失敗時の呼び出しでは、元の失敗原因を
+        上書きしないためでもある。
         """
         try:
             temp_path.unlink(missing_ok=True)
         except OSError:
             if self._on_cleanup_failure is not None:
-                self._on_cleanup_failure(temp_path)
+                with contextlib.suppress(Exception):
+                    self._on_cleanup_failure(temp_path)

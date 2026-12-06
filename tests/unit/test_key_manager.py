@@ -666,8 +666,35 @@ def _system32_tool(name: str) -> str:
     return str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / name)
 
 
+#: SDDL の ACE（`(種別;フラグ;権利;オブジェクトGUID;継承GUID;SID)`）の SID 欄。
+_ACE_TRUSTEE = re.compile(r"(\((?:[^;()]*;){5})([^;()]+)\)")
+
+
+def _canonical_sid(trustee: str) -> str:
+    """SDDL の SID 別名（`LA`・`SY` 等）または SID 文字列を `S-1-...` 形式へ正規化する（Windows 専用）。"""
+    advapi32 = win._load_windows_library("advapi32")
+    kernel32 = win._load_windows_library("kernel32")
+    advapi32.ConvertStringSidToSidW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertStringSidToSidW.restype = ctypes.c_int
+    win._configure_sid_conversion(advapi32, kernel32)
+    sid = ctypes.c_void_p()
+    if not advapi32.ConvertStringSidToSidW(trustee, ctypes.byref(sid)):
+        raise OSError(f"ConvertStringSidToSidW failed: {trustee}")
+    try:
+        return win._sid_to_string(advapi32, kernel32, sid.value)
+    finally:
+        kernel32.LocalFree(sid)
+
+
 def _real_sddl_of(path: Path) -> str:
-    """icacls /save でファイルの DACL を SDDL として取得する（Windows 専用）。"""
+    """icacls /save でファイルの DACL を SDDL として取得する（Windows 専用）。
+
+    SDDL への変換では組み込み Administrator（RID 500）が `LA` のように別名で
+    表記されることがあるため、各 ACE の SID 欄を `S-1-...` 形式に揃えて返す。
+    """
     saved = path.with_name(path.name + ".acl")
     subprocess.run(
         [_system32_tool("icacls.exe"), str(path), "/save", str(saved)],
@@ -675,9 +702,12 @@ def _real_sddl_of(path: Path) -> str:
         capture_output=True,
     )
     try:
-        return saved.read_bytes().decode("utf-16-le").splitlines()[1]
+        sddl = saved.read_bytes().decode("utf-16-le").splitlines()[1]
     finally:
         saved.unlink()
+    return _ACE_TRUSTEE.sub(
+        lambda match: f"{match.group(1)}{_canonical_sid(match.group(2))})", sddl
+    )
 
 
 def _real_file_with_sddl(path: Path, sddl: str) -> int:
@@ -1869,6 +1899,65 @@ class TestRotateKeyFileOldestGenerationProtection:
         assert _PARKED_OLDEST_NAME.fullmatch(parked[0].name)
         assert parked[0].read_bytes() == b"\x03" * 32
         assert leftovers == parked
+
+    @pytest.mark.parametrize(
+        "notification_error",
+        [OSError("SENTINEL-NOTIFY"), ValueError("I/O operation on closed file")],
+        ids=["os-error", "value-error"],
+    )
+    def test_failing_cleanup_notification_does_not_interrupt_committed_rotation(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        notification_error: Exception,
+    ) -> None:
+        """配置成功後の退避ファイル削除に失敗し、さらにその通知自体も失敗した場合でも、
+        例外を送出せずローテーションを完了することを確認する（呼び出し元の
+        暗号化データ再暗号化を妨げない）。
+        """
+        notified: list[Path] = []
+
+        def _failing_notification(path: Path) -> None:
+            notified.append(path)
+            raise notification_error
+
+        key_manager = KeyManager(on_cleanup_failure=_failing_notification)
+        target = tmp_path / "master.key"
+        self._seed_full_generations(target)
+        real_unlink = Path.unlink
+
+        def _unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name.endswith(".old"):
+                raise OSError("simulated unlink failure")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _unlink)
+
+        assert key_manager.rotate_key_file(target, b"\x09" * 32) == target
+
+        assert target.read_bytes() == b"\x09" * 32
+        assert Path(f"{target}.1").read_bytes() == b"\x00" * 32
+        parked = [p for p in tmp_path.iterdir() if p.name.endswith(".old")]
+        assert notified == parked
+
+    def test_failing_cleanup_notification_does_not_mask_original_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """配置と一時ファイル削除がともに失敗し、さらに通知も失敗した場合、
+        通知の例外ではなく元の失敗が KeyStorageError として送出されることを確認する。
+        """
+
+        def _failing_notification(path: Path) -> None:
+            raise ValueError("I/O operation on closed file")
+
+        key_manager = KeyManager(on_cleanup_failure=_failing_notification)
+        monkeypatch.setattr(os, "replace", _raise_os_error)
+        monkeypatch.setattr(Path, "unlink", _raise_os_error)
+
+        with pytest.raises(KeyStorageError) as excinfo:
+            key_manager.create_key_file(tmp_path / "master.key")
+
+        assert excinfo.value.message_key is MsgKey.KEY_STORAGE_FAILED
 
     def test_dacl_rejection_leaves_all_generations_untouched(
         self,
