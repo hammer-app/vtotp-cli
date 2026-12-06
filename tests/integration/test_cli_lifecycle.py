@@ -21,6 +21,7 @@ from typing import Iterator, Sequence
 import pytest
 
 from vtotp.__main__ import main
+from vtotp.cli import handler as handler_module
 from vtotp.core.key_manager import KeyManager
 
 #: サブプロセス1回あたりのタイムアウト秒数。
@@ -270,10 +271,19 @@ def in_process_cli(home_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     """``vtotp.__main__.main`` をプロセス内で実行するための環境を整える。
 
     鍵保存処理へ観測・障害注入用の差し替えを行うためにプロセス内で実行する。
-    ``HOME`` を隔離ディレクトリへ差し替え、言語を英語に固定し、
-    ``VTOTP_KEY_PATH`` を除去する。umask を ``0o000`` にして、鍵ファイルの
-    権限が umask に依存せず 0600 になることを検証できるようにする（終了時に復元）。
+    ``CliHandler`` の既定の config.json パス（``handler.DEFAULT_CONFIG_PATH``）は
+    モジュール読み込み時に実際のホームディレクトリから確定済みのため、``HOME``
+    の差し替えだけでは隔離されない。そこで既定パス自体を隔離ディレクトリへ
+    差し替える（既定の暗号化データの配置先はその親ディレクトリに従う）。
+    あわせて言語を英語に固定し、``VTOTP_KEY_PATH`` を除去する。umask を
+    ``0o000`` にして、鍵ファイルの権限が umask に依存せず 0600 になることを
+    検証できるようにする（終了時に復元）。
     """
+    isolated_config_dir = home_dir / ".vtotp"
+    monkeypatch.setattr(handler_module, "DEFAULT_CONFIG_DIR", isolated_config_dir)
+    monkeypatch.setattr(
+        handler_module, "DEFAULT_CONFIG_PATH", isolated_config_dir / "config.json"
+    )
     monkeypatch.setenv("HOME", str(home_dir))
     monkeypatch.setenv("VTOTP_LANG", "en")
     monkeypatch.delenv("VTOTP_KEY_PATH", raising=False)
@@ -332,10 +342,17 @@ class TestPosixKeyFilePermissions:
     @pytest.mark.usefixtures("in_process_cli")
     @pytest.mark.parametrize("command", ["init", "rekey"])
     def test_temp_key_file_is_owner_only_before_placement(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+        self,
+        home_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        command: str,
     ) -> None:
         """配置（``os.replace``）直前の一時鍵ファイルが、鍵を書き込んだ状態で
         既に 0600 であり、配置後には残らないことを実ファイルで確認する。
+
+        config.json と暗号化データが隔離ディレクトリ側に作成されること（実際の
+        ホームディレクトリへ書き込まないこと）もあわせて確認する。
         """
         key_dir = tmp_path / "keys"
         key_path = key_dir / "master.key"
@@ -363,6 +380,13 @@ class TestPosixKeyFilePermissions:
         assert temp_size == KeyManager.KEY_SIZE_BYTES
         assert not temp_path.exists()
         assert _file_mode(key_path) == 0o600
+
+        isolated_config_dir = home_dir / ".vtotp"
+        saved_config = json.loads(
+            (isolated_config_dir / "config.json").read_text(encoding="utf-8")
+        )
+        assert saved_config["key_path"] == str(key_path)
+        assert (isolated_config_dir / "vtotp-secrets.enc").is_file()
 
     @pytest.mark.usefixtures("in_process_cli")
     @pytest.mark.parametrize("command", ["init", "rekey"])
