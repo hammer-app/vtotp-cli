@@ -294,6 +294,54 @@ def in_process_cli(home_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
         os.umask(previous_umask)
 
 
+@pytest.mark.usefixtures("in_process_cli")
+class TestKeyFileReplacedAfterPlacement:
+    """鍵の配置直後の差し替えに対する ``init`` / ``rekey`` の挙動を全OSで検証する。"""
+
+    @pytest.mark.parametrize("command", ["init", "rekey"])
+    def test_command_aborts_without_touching_storage_or_config(
+        self,
+        home_dir: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        command: str,
+    ) -> None:
+        """終了コード1で停止し、config.jsonと暗号化データを作成・変更しないことを
+        確認する。rekeyでは旧鍵が ``<key_path>.1`` に残ることも確認する。
+        """
+        config_dir = home_dir / ".vtotp"
+        key_path = tmp_path / "keys" / "master.key"
+        old_key: bytes | None = None
+        if command == "rekey":
+            assert main(["init", "--key", str(key_path), "-l", "en"]) == 0
+            old_key = key_path.read_bytes()
+
+        def snapshot() -> dict[str, bytes]:
+            return {p.name: p.read_bytes() for p in config_dir.glob("*")}
+
+        before = snapshot()
+        assert set(before) == (
+            {"config.json", "vtotp-secrets.enc"} if command == "rekey" else set()
+        )
+        attacker_file = tmp_path / "attacker.key"
+        attacker_file.write_bytes(b"\xa5" * 32)
+        original_place = KeyManager._place_key_file
+
+        def tampering_place(
+            manager: KeyManager, temp_path: Path, path: Path, *, rotate: bool
+        ) -> None:
+            original_place(manager, temp_path, path, rotate=rotate)
+            os.replace(attacker_file, path)
+
+        monkeypatch.setattr(KeyManager, "_place_key_file", tampering_place)
+
+        assert main([command, "--key", str(key_path), "-l", "en"]) == 1
+
+        assert snapshot() == before
+        if old_key is not None:
+            assert Path(f"{key_path}.1").read_bytes() == old_key
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file permission test")
 class TestPosixKeyFilePermissions:
     """Linux / macOS で一時・最終鍵ファイルが実ファイルとして 0600 になることを検証する。

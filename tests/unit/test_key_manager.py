@@ -290,6 +290,132 @@ class TestLoadKey:
             key_manager.load_key(target)
 
 
+class TestStoredKeyMatches:
+    """stored_key_matches()（配置済み鍵ファイルとメモリ上の鍵の照合）に関するテスト。"""
+
+    def test_returns_true_for_created_key_file(self, tmp_path: Path) -> None:
+        """保存した鍵と同じ鍵を渡した場合にTrueを返すことを確認する。"""
+        key_manager = KeyManager()
+        target = tmp_path / "master.key"
+        key = key_manager.generate_key()
+        key_manager.create_key_file(target, key)
+
+        assert key_manager.stored_key_matches(target, key) is True
+
+    @pytest.mark.parametrize(
+        "content",
+        [b"\x02" * 32, b"\x01" * 31, b"\x01" * 33, b""],
+        ids=["different", "truncated", "extended", "empty"],
+    )
+    def test_returns_false_for_different_content(
+        self, tmp_path: Path, content: bytes
+    ) -> None:
+        """内容または長さが異なる場合にFalseを返すことを確認する。"""
+        target = tmp_path / "master.key"
+        target.write_bytes(content)
+
+        assert KeyManager().stored_key_matches(target, b"\x01" * 32) is False
+
+    def test_returns_false_when_file_is_missing(self, tmp_path: Path) -> None:
+        """鍵ファイルが削除されている場合にFalseを返すことを確認する。"""
+        assert (
+            KeyManager().stored_key_matches(tmp_path / "missing.key", b"\x01" * 32)
+            is False
+        )
+
+    def test_returns_false_for_non_regular_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """開いた対象が通常ファイルでない場合に、読み取らずFalseを返すことを確認する。"""
+        target = tmp_path / "master.key"
+        target.write_bytes(b"\x01" * 32)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                key_manager_module.os,
+                "fstat",
+                lambda fd: SimpleNamespace(st_mode=stat.S_IFIFO),
+            )
+            assert KeyManager().stored_key_matches(target, b"\x01" * 32) is False
+
+    @pytest.mark.parametrize("chunk_size", [1, 20, 32])
+    @pytest.mark.parametrize(
+        ("content", "expected", "expected_read_size"),
+        [
+            (b"\x01" * 32, True, 32),
+            (b"\x01" * 31, False, 31),
+            (b"\x01" * 33, False, 33),
+            (b"\x01" * 4096, False, 33),
+        ],
+        ids=["valid", "truncated", "one-byte-over", "oversized"],
+    )
+    def test_short_reads_do_not_affect_result(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        chunk_size: int,
+        content: bytes,
+        expected: bool,
+        expected_read_size: int,
+    ) -> None:
+        """`os.read` がEOF前に要求より少ないバイト数を返しても、正しい鍵を拒否せず、
+        先頭32バイトが一致する過大なファイルも受理しないことを確認する。
+        読み取り量が33バイトを超えないことも確認する。
+        """
+        target = tmp_path / "master.key"
+        target.write_bytes(content)
+        real_read = os.read
+        chunks: list[bytes] = []
+
+        def _short_read(fd: int, length: int) -> bytes:
+            chunks.append(real_read(fd, min(length, chunk_size)))
+            return chunks[-1]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(key_manager_module.os, "read", _short_read)
+            result = KeyManager().stored_key_matches(target, b"\x01" * 32)
+
+        assert result is expected
+        assert len(b"".join(chunks)) == expected_read_size
+
+    def test_read_failure_returns_false_and_closes_descriptor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """読み取りに失敗した場合にFalseを返し、記述子を閉じることを確認する。"""
+        target = tmp_path / "master.key"
+        target.write_bytes(b"\x01" * 32)
+        opened: list[int] = []
+
+        def _failing_read(fd: int, length: int) -> bytes:
+            opened.append(fd)
+            raise OSError("SENTINEL-READ")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(key_manager_module.os, "read", _failing_read)
+            assert KeyManager().stored_key_matches(target, b"\x01" * 32) is False
+
+        [fd] = opened
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO test")
+    def test_fifo_does_not_block(self, tmp_path: Path) -> None:
+        """差し替え先が書き手のいないFIFOでも、待機せずFalseを返すことを確認する。"""
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from vtotp.core.key_manager import KeyManager\n"
+            "os.mkfifo(sys.argv[1])\n"
+            "print(KeyManager().stored_key_matches(Path(sys.argv[1]), bytes(32)))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path / "fifo.key")],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.stdout.strip() == "False", result.stderr
+
+
 class TestResolveKeyPath:
     """resolve_key_path に関するテスト（優先順位: CLI > 環境変数 > config.json）。"""
 
