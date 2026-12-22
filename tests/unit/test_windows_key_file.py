@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -926,7 +927,7 @@ class TestCreateProtectedTempFile:
     ) -> None:
         """名前衝突時は別のランダム名で再試行し、衝突した既存ファイルを削除・変更しないことを確認する。"""
         names = iter(["aaaa", "aaaa", "bbbb"])
-        monkeypatch.setattr(win.secrets, "token_hex", lambda size: next(names))
+        monkeypatch.setattr(secrets, "token_hex", lambda size: next(names))
         existing = tmp_path / ".master.key.aaaa.tmp"
         existing.write_bytes(b"someone else")
         recorder = _Recorder(fake_files.events)
@@ -945,7 +946,7 @@ class TestCreateProtectedTempFile:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """再試行上限に達した場合は OSError で中断し、記述子を解放し既存ファイルを残すことを確認する。"""
-        monkeypatch.setattr(win.secrets, "token_hex", lambda size: "aaaa")
+        monkeypatch.setattr(secrets, "token_hex", lambda size: "aaaa")
         existing = tmp_path / ".master.key.aaaa.tmp"
         existing.write_bytes(b"someone else")
         recorder = _Recorder(fake_files.events)
