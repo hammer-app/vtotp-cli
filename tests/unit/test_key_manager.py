@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 import io
 import os
 import re
@@ -1438,7 +1439,7 @@ class TestVerifyWindowsDaclReal:
         `CreateFileW` に DACL を明示すると OS が保護済みとして扱うため、ここでは
         セキュリティ記述子を渡さずに通常作成したファイルを用いる。
         """
-        import msvcrt
+        msvcrt: Any = importlib.import_module("msvcrt")
 
         target = tmp_path / "inherited.key"
         target.write_bytes(b"")

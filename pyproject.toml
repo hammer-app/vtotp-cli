@@ -37,3 +37,7 @@ where = ["src"]
 [tool.black]
 target-version = ["py311"]
 line-length = 88
+
+[tool.mypy]
+files = ["src", "tests"]
+strict = true

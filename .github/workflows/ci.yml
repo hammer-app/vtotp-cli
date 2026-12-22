@@ -51,6 +51,10 @@ jobs:
       - name: Lint with flake8
         run: python -m flake8 src tests
 
+      - name: Type-check with mypy
+        # Targets (src, tests) and strict mode come from pyproject.toml.
+        run: python -m mypy
+
       - name: Run tests with pytest
         # CLAUDE.md requires 100% coverage across src/vtotp.
         run: python -m pytest --cov=src/vtotp --cov-report=term-missing --cov-fail-under=100

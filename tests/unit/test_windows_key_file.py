@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import importlib
 import os
 import re
 import secrets
@@ -1193,7 +1194,7 @@ class TestRealWindowsCreation:
 
     def test_unprotected_inherited_dacl_is_rejected(self, tmp_path: Path) -> None:
         """通常作成された（親から継承した、保護されていない）DACL は検証不能として拒否することを確認する。"""
-        import msvcrt
+        msvcrt: Any = importlib.import_module("msvcrt")
 
         target = tmp_path / "inherited.key"
         target.write_bytes(b"")
