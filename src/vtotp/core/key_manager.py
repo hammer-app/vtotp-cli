@@ -146,7 +146,9 @@ class KeyManager:
         暗号化データの作成・再暗号化の前に確認するために使う。比較には
         `hmac.compare_digest` を用いる。読み取れない場合や通常ファイルでない
         場合も、一致を確認できないため `False` を返す。差し替え先が FIFO でも
-        待機せず、巨大なファイルでも必要量しか読まない。
+        待機せず、巨大なファイルでも必要量しか読まない。`os.read` は EOF 前でも
+        要求より少ないバイト数を返し得るため、EOF または `expected_key` の長さ
+        + 1 バイトに達するまで読み切ってから比較する。
 
         確認後の差し替えは検知できないため、呼び出し元は以降の暗号化に
         ファイルから読み直した値ではなく、メモリ上の鍵を使うこと。
@@ -159,7 +161,13 @@ class KeyManager:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return False
-            stored_key = os.read(fd, self.KEY_SIZE_BYTES + 1)
+            read_limit = len(expected_key) + 1
+            stored_key = b""
+            while len(stored_key) < read_limit:
+                chunk = os.read(fd, read_limit - len(stored_key))
+                if not chunk:
+                    break
+                stored_key += chunk
         except OSError:
             return False
         finally:

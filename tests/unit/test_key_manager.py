@@ -337,6 +337,46 @@ class TestStoredKeyMatches:
             )
             assert KeyManager().stored_key_matches(target, b"\x01" * 32) is False
 
+    @pytest.mark.parametrize("chunk_size", [1, 20, 32])
+    @pytest.mark.parametrize(
+        ("content", "expected", "expected_read_size"),
+        [
+            (b"\x01" * 32, True, 32),
+            (b"\x01" * 31, False, 31),
+            (b"\x01" * 33, False, 33),
+            (b"\x01" * 4096, False, 33),
+        ],
+        ids=["valid", "truncated", "one-byte-over", "oversized"],
+    )
+    def test_short_reads_do_not_affect_result(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        chunk_size: int,
+        content: bytes,
+        expected: bool,
+        expected_read_size: int,
+    ) -> None:
+        """`os.read` がEOF前に要求より少ないバイト数を返しても、正しい鍵を拒否せず、
+        先頭32バイトが一致する過大なファイルも受理しないことを確認する。
+        読み取り量が33バイトを超えないことも確認する。
+        """
+        target = tmp_path / "master.key"
+        target.write_bytes(content)
+        real_read = os.read
+        chunks: list[bytes] = []
+
+        def _short_read(fd: int, length: int) -> bytes:
+            chunks.append(real_read(fd, min(length, chunk_size)))
+            return chunks[-1]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(key_manager_module.os, "read", _short_read)
+            result = KeyManager().stored_key_matches(target, b"\x01" * 32)
+
+        assert result is expected
+        assert len(b"".join(chunks)) == expected_read_size
+
     def test_read_failure_returns_false_and_closes_descriptor(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
