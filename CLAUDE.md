@@ -19,7 +19,7 @@ Refer to `docs/REQUIREMENTS.md` for functional requirements and `docs/DESIGN.md`
 - **Run Tests:** `pytest`
 - **Run Tests with Coverage:** `pytest --cov=src/vtotp`
 - **Format Code:** `black src tests`
-- **Lint Code:** `flake8 src tests` / `mypy src`
+- **Lint Code:** `flake8 src tests` / `mypy`
 
 ## Code Style & Architecture Standards
 

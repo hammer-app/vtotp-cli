@@ -41,10 +41,11 @@ python -m flake8 src tests
 ### mypy
 
 ```bash
-python -m mypy src
+python -m mypy
 ```
 
-`mypy` は型の整合性と未使用のコードを検出し、型安全性を担保します。
+`mypy` は型の整合性を検査し、型安全性を担保します。
+`strict` と対象は `pyproject.toml` で定義しています。
 
 ### black --check
 
