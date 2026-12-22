@@ -13,9 +13,11 @@ Windows 上で鍵を保存・検証する場合にのみ遅延インポートす
 from __future__ import annotations
 
 import contextlib
+import hmac
 import io
 import os
 import secrets
+import stat
 import tempfile
 from pathlib import Path
 from typing import BinaryIO, Callable
@@ -136,6 +138,33 @@ class KeyManager:
         if len(data) != self.KEY_SIZE_BYTES:
             raise InvalidKeyError(MsgKey.KEY_INVALID_SIZE, context={"path": str(path)})
         return data
+
+    def stored_key_matches(self, path: Path, expected_key: bytes) -> bool:
+        """配置済みの鍵ファイル `path` の内容が `expected_key` と一致するかを返す。
+
+        `init` / `rekey` が、鍵の配置後に第三者がファイルを差し替えていないかを
+        暗号化データの作成・再暗号化の前に確認するために使う。比較には
+        `hmac.compare_digest` を用いる。読み取れない場合や通常ファイルでない
+        場合も、一致を確認できないため `False` を返す。差し替え先が FIFO でも
+        待機せず、巨大なファイルでも必要量しか読まない。
+
+        確認後の差し替えは検知できないため、呼び出し元は以降の暗号化に
+        ファイルから読み直した値ではなく、メモリ上の鍵を使うこと。
+        """
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return False
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            stored_key = os.read(fd, self.KEY_SIZE_BYTES + 1)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+        return hmac.compare_digest(stored_key, expected_key)
 
     def resolve_key_path(
         self,

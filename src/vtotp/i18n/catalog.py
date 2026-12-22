@@ -31,6 +31,7 @@ class MsgKey(StrEnum):
     KEY_STORAGE_FAILED = "key_storage_failed"
     KEY_PERMISSION_SETUP_FAILED = "key_permission_setup_failed"
     KEY_TEMP_FILE_LEFTOVER = "key_temp_file_leftover"
+    KEY_FILE_MISMATCH = "key_file_mismatch"
 
     STORAGE_FILE_NOT_FOUND = "storage_file_not_found"
     STORAGE_FILE_UNREADABLE = "storage_file_unreadable"
@@ -74,6 +75,7 @@ class MsgKey(StrEnum):
 
     REKEY_ROTATION_LIMIT_NOTICE = "rekey_rotation_limit_notice"
     REKEY_ROTATION_LIMIT_CONFIRM = "rekey_rotation_limit_confirm"
+    REKEY_KEY_FILE_MISMATCH = "rekey_key_file_mismatch"
     REKEY_DONE = "rekey_done"
 
     CONFIG_SUMMARY = "config_summary"
@@ -113,6 +115,11 @@ EN_CATALOG: Catalog = {
     ),
     MsgKey.KEY_TEMP_FILE_LEFTOVER: (
         "Could not remove a temporary key file. Delete it manually: {path}"
+    ),
+    MsgKey.KEY_FILE_MISMATCH: (
+        "The saved key file does not match the generated key. "
+        "Another process may have replaced it; check who can write to "
+        "its folder. Encrypted storage was not initialized: {path}"
     ),
     MsgKey.STORAGE_FILE_NOT_FOUND: "Encrypted storage file not found: {path}",
     MsgKey.STORAGE_FILE_UNREADABLE: "Could not read the encrypted storage file: {path}",
@@ -182,6 +189,12 @@ EN_CATALOG: Catalog = {
         "Backups or past encrypted data requiring this key may become "
         "permanently undecryptable. Continue?"
     ),
+    MsgKey.REKEY_KEY_FILE_MISMATCH: (
+        "The saved key file does not match the new key: {path}\n"
+        "Another process may have replaced it; check who can write to "
+        "its folder. The data was not re-encrypted and still requires "
+        "the previous key: {previous_path}"
+    ),
     MsgKey.REKEY_DONE: "Key updated and data re-encrypted: {path}",
     MsgKey.CONFIG_SUMMARY: (
         "config_path: {config_path}\n"
@@ -216,6 +229,11 @@ JA_CATALOG: Catalog = {
     ),
     MsgKey.KEY_TEMP_FILE_LEFTOVER: (
         "一時鍵ファイルを削除できませんでした。手動で削除してください: {path}"
+    ),
+    MsgKey.KEY_FILE_MISMATCH: (
+        "保存した鍵ファイルの内容が、生成した鍵と一致しません。"
+        "他のプロセスに差し替えられた可能性があります。保存先フォルダーの"
+        "書き込み権限を確認してください。暗号化データは初期化していません: {path}"
     ),
     MsgKey.STORAGE_FILE_NOT_FOUND: "暗号化データファイルが見つかりません: {path}",
     MsgKey.STORAGE_FILE_UNREADABLE: "暗号化データファイルを読み込めません: {path}",
@@ -274,6 +292,12 @@ JA_CATALOG: Catalog = {
     MsgKey.REKEY_ROTATION_LIMIT_CONFIRM: (
         "この鍵を必要とするバックアップや過去の暗号化データは、"
         "今後復号できなくなる可能性があります。続行しますか？"
+    ),
+    MsgKey.REKEY_KEY_FILE_MISMATCH: (
+        "保存した鍵ファイルの内容が、新しい鍵と一致しません: {path}\n"
+        "他のプロセスに差し替えられた可能性があります。保存先フォルダーの"
+        "書き込み権限を確認してください。データは再暗号化しておらず、"
+        "復号には以前の鍵が必要です: {previous_path}"
     ),
     MsgKey.REKEY_DONE: "鍵を更新し、データを再暗号化しました: {path}",
     MsgKey.CONFIG_SUMMARY: (
