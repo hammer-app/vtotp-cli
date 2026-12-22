@@ -331,7 +331,7 @@ class TestStoredKeyMatches:
         target.write_bytes(b"\x01" * 32)
         with monkeypatch.context() as patch:
             patch.setattr(
-                key_manager_module.os,
+                os,
                 "fstat",
                 lambda fd: SimpleNamespace(st_mode=stat.S_IFIFO),
             )
@@ -371,7 +371,7 @@ class TestStoredKeyMatches:
             return chunks[-1]
 
         with monkeypatch.context() as patch:
-            patch.setattr(key_manager_module.os, "read", _short_read)
+            patch.setattr(os, "read", _short_read)
             result = KeyManager().stored_key_matches(target, b"\x01" * 32)
 
         assert result is expected
@@ -390,7 +390,7 @@ class TestStoredKeyMatches:
             raise OSError("SENTINEL-READ")
 
         with monkeypatch.context() as patch:
-            patch.setattr(key_manager_module.os, "read", _failing_read)
+            patch.setattr(os, "read", _failing_read)
             assert KeyManager().stored_key_matches(target, b"\x01" * 32) is False
 
         [fd] = opened
