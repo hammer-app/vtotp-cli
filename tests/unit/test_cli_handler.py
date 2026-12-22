@@ -13,7 +13,9 @@ from typing import Callable
 
 import pytest
 
+from vtotp.cli import formatter
 from vtotp.cli.handler import CliHandler, ENV_KEY_PATH_VARIABLE
+from vtotp.core import windows_key_file
 from vtotp.core.key_manager import KeyManager
 from vtotp.core.secure_storage import SecureStorage
 from vtotp.domain.exceptions import CommandParseError
@@ -569,8 +571,9 @@ class TestInitCommand:
         def _raise_os_error(*args: object, **kwargs: object) -> None:
             raise OSError("simulated permission failure")
 
+        # Unix系は chmod、Windows は保護 DACL 用のユーザー SID 取得を失敗させる。
         monkeypatch.setattr(os, "chmod", _raise_os_error)
-        monkeypatch.setattr("subprocess.run", _raise_os_error)
+        monkeypatch.setattr(windows_key_file, "current_user_sid", _raise_os_error)
 
         key_dir = tmp_path / "vault"
         key_path = key_dir / "master.key"
@@ -583,6 +586,49 @@ class TestInitCommand:
         assert "Failed to restrict access to the key file" in stderr.getvalue()
         assert "Traceback" not in stderr.getvalue()
         assert list(key_dir.iterdir()) == []
+
+    def test_leftover_temp_key_file_is_reported_as_warning(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        tmp_path: Path,
+        stdout: io.StringIO,
+        stderr: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """鍵の配置と一時ファイルの削除がともに失敗した場合、元のエラーで終了しつつ、
+        残存した一時ファイルのパスだけを警告し、OS のエラー詳細を出さないことを確認する。
+        """
+        real_replace = os.replace
+        real_unlink = Path.unlink
+
+        def _replace(source: Path, destination: Path) -> None:
+            if str(source).endswith(".tmp"):
+                raise OSError("SENTINEL-REPLACE")
+            real_replace(source, destination)
+
+        def _unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name.endswith(".tmp"):
+                raise OSError("SENTINEL-UNLINK")
+            real_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(os, "replace", _replace)
+        monkeypatch.setattr(Path, "unlink", _unlink)
+        key_dir = tmp_path / "vault"
+        key_path = key_dir / "master.key"
+
+        exit_code = handler_factory().run(["init", "--key", str(key_path)])
+
+        assert exit_code == 1
+        assert stdout.getvalue() == ""
+        (leftover,) = key_dir.iterdir()
+        output = stderr.getvalue()
+        assert (
+            f"Warning: Could not remove a temporary key file. "
+            f"Delete it manually: {leftover}"
+        ) in output
+        assert f"Failed to save the key file: {key_path}" in output
+        assert "SENTINEL" not in output
+        assert "Traceback" not in output
 
     def test_unexpected_os_error_outside_key_storage_falls_back_to_exit_code_1(
         self,
@@ -1726,7 +1772,7 @@ class TestRekeyCommand:
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "chmod", _raise_os_error)
-            patch.setattr("subprocess.run", _raise_os_error)
+            patch.setattr(windows_key_file, "current_user_sid", _raise_os_error)
             exit_code = handler_factory().run(["rekey", "--key", str(key_path)])
 
         assert exit_code == 1
@@ -1753,6 +1799,71 @@ class TestRekeyCommand:
         exit_code = accepted_handler.run(["rekey", "--key", str(key_path)])
         assert exit_code == 0
 
+    @pytest.mark.parametrize(
+        "notification_error",
+        [
+            BrokenPipeError("SENTINEL-NOTIFY"),
+            ValueError("I/O operation on closed file"),
+        ],
+        ids=["broken-pipe", "closed-stream"],
+    )
+    def test_rekey_reencrypts_data_even_if_leftover_warning_cannot_be_written(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        initialized_handler: tuple[CliHandler, Path],
+        stdout: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+        notification_error: Exception,
+    ) -> None:
+        """新鍵の配置後に退避ファイルの削除と残存警告の出力がともに失敗しても、
+        rekeyが暗号化データの再暗号化まで完了し、新鍵でデータを読み出せることを確認する。
+        """
+        _, key_path = initialized_handler
+        handler_factory(stdin="JBSWY3DPEHPK3PXP\n").run(
+            ["add", "github", "--key", str(key_path), "--stdin"]
+        )
+        old_key_bytes = key_path.read_bytes()
+        for generation in (1, 2, 3):
+            Path(f"{key_path}.{generation}").write_bytes(bytes([generation]) * 32)
+
+        real_unlink = Path.unlink
+        real_write_warning = formatter.write_warning
+        attempted_warnings: list[str] = []
+
+        def _unlink(self: Path, missing_ok: bool = False) -> None:
+            if self.name.endswith(".old"):
+                raise OSError("SENTINEL-UNLINK")
+            real_unlink(self, missing_ok=missing_ok)
+
+        def _write_warning(
+            key: MsgKey,
+            language: str,
+            *,
+            stream: io.StringIO | None = None,
+            **context: str,
+        ) -> None:
+            if key is MsgKey.KEY_TEMP_FILE_LEFTOVER:
+                attempted_warnings.append(context["path"])
+                raise notification_error
+            real_write_warning(key, language, stream=stream, **context)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", _unlink)
+            patch.setattr(formatter, "write_warning", _write_warning)
+            exit_code = handler_factory(["y"]).run(["rekey", "--key", str(key_path)])
+
+        assert exit_code == 0
+        assert len(attempted_warnings) == 1
+        assert attempted_warnings[0].endswith(".old")
+        assert key_path.read_bytes() != old_key_bytes
+        assert Path(f"{key_path}.1").read_bytes() == old_key_bytes
+
+        stdout.truncate(0)
+        stdout.seek(0)
+        list_exit_code = handler_factory().run(["list", "--key", str(key_path)])
+        assert list_exit_code == 0
+        assert "github" in stdout.getvalue()
+
     def test_rekey_output_does_not_leak_key_bytes(
         self,
         handler_factory: Callable[..., CliHandler],
@@ -1771,6 +1882,187 @@ class TestRekeyCommand:
         combined = stdout.getvalue() + stderr.getvalue()
         assert old_key_bytes.hex() not in combined
         assert new_key_bytes.hex() not in combined
+
+
+class TestKeyFileReplacedAfterPlacement:
+    """鍵ファイルの配置直後に第三者が差し替えた場合の `init` / `rekey` のテスト。"""
+
+    ATTACKER_KEY: bytes = b"\xa5" * 32
+
+    @staticmethod
+    def _tamper_after_placement(
+        monkeypatch: pytest.MonkeyPatch, replacement: bytes | None
+    ) -> None:
+        """配置直後に、鍵ファイルを `replacement` で差し替える（`None` は削除）。"""
+        original_place = KeyManager._place_key_file
+
+        def _place(
+            manager: KeyManager, temp_path: Path, path: Path, *, rotate: bool
+        ) -> None:
+            original_place(manager, temp_path, path, rotate=rotate)
+            path.unlink()
+            if replacement is not None:
+                path.write_bytes(replacement)
+
+        monkeypatch.setattr(KeyManager, "_place_key_file", _place)
+
+    @staticmethod
+    def _capture_generated_keys(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+        """`generate_key` が生成した鍵を記録する。"""
+        generated: list[bytes] = []
+        original_generate = KeyManager.generate_key
+
+        def _generate(manager: KeyManager) -> bytes:
+            generated.append(original_generate(manager))
+            return generated[-1]
+
+        monkeypatch.setattr(KeyManager, "generate_key", _generate)
+        return generated
+
+    @pytest.mark.parametrize(
+        "replacement",
+        [ATTACKER_KEY, b"short", None],
+        ids=["attacker-key", "invalid-size", "deleted"],
+    )
+    @pytest.mark.parametrize("language", ["en", "ja"])
+    def test_init_fails_without_creating_storage_or_config(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        tmp_path: Path,
+        config_path: Path,
+        stdout: io.StringIO,
+        stderr: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+        replacement: bytes | None,
+        language: str,
+    ) -> None:
+        """initが終了コード1で停止し、ストレージもconfig.jsonも作成しないことを確認する。"""
+        key_path = tmp_path / "keys" / "master.key"
+        generated = self._capture_generated_keys(monkeypatch)
+        self._tamper_after_placement(monkeypatch, replacement)
+
+        exit_code = handler_factory().run(
+            ["init", "--key", str(key_path), "-l", language]
+        )
+
+        assert exit_code == 1
+        assert not config_path.exists()
+        assert list(tmp_path.rglob("*.enc")) == []
+        catalog = EN_CATALOG if language == "en" else JA_CATALOG
+        output = stderr.getvalue()
+        assert catalog[MsgKey.KEY_FILE_MISMATCH].format(path=key_path) in output
+        assert stdout.getvalue() == ""
+        for key in (*generated, self.ATTACKER_KEY):
+            assert key.hex() not in output
+            assert repr(key) not in output
+
+    def test_failed_init_keeps_existing_config_and_storage(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        initialized_handler: tuple[CliHandler, Path],
+        tmp_path: Path,
+        config_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """既存環境での再initが中止された場合、config.jsonとストレージを変更しないことを確認する。"""
+        [storage_path] = tmp_path.rglob("*.enc")
+        before = (config_path.read_bytes(), storage_path.read_bytes())
+        self._tamper_after_placement(monkeypatch, self.ATTACKER_KEY)
+
+        exit_code = handler_factory().run(
+            ["init", "--key", str(tmp_path / "other.key"), "-l", "en"]
+        )
+
+        assert exit_code == 1
+        assert (config_path.read_bytes(), storage_path.read_bytes()) == before
+
+    def test_init_encrypts_with_in_memory_key_when_replaced_after_check(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """照合の直後に差し替えられても、生成した鍵でストレージを暗号化し、
+        次回の利用が終了コード4で失敗する（差し替えを検知できる）ことを確認する。
+        """
+        key_path = tmp_path / "master.key"
+        generated = self._capture_generated_keys(monkeypatch)
+        original_matches = KeyManager.stored_key_matches
+
+        def _matches(manager: KeyManager, path: Path, expected_key: bytes) -> bool:
+            result = original_matches(manager, path, expected_key)
+            path.write_bytes(self.ATTACKER_KEY)
+            return result
+
+        monkeypatch.setattr(KeyManager, "stored_key_matches", _matches)
+
+        init_args = ["init", "--key", str(key_path), "-l", "en"]
+        assert handler_factory().run(init_args) == 0
+
+        [storage_path] = tmp_path.rglob("*.enc")
+        assert SecureStorage().load_secrets(storage_path, generated[0]) == {}
+        add_args = ["add", "github", "--key", str(key_path), "--stdin"]
+        assert handler_factory(stdin="JBSWY3DPEHPK3PXP\n").run(add_args) == 4
+
+    @pytest.mark.parametrize(
+        "replacement",
+        [ATTACKER_KEY, b"short", None],
+        ids=["attacker-key", "invalid-size", "deleted"],
+    )
+    @pytest.mark.parametrize("language", ["en", "ja"])
+    def test_rekey_aborts_and_data_stays_readable_with_previous_key(
+        self,
+        handler_factory: Callable[..., CliHandler],
+        initialized_handler: tuple[CliHandler, Path],
+        tmp_path: Path,
+        stdout: io.StringIO,
+        stderr: io.StringIO,
+        monkeypatch: pytest.MonkeyPatch,
+        replacement: bytes | None,
+        language: str,
+    ) -> None:
+        """rekeyが終了コード1で停止し、ストレージと退避済みの鍵を変更せず、
+        `<key_path>.1` の旧鍵でデータを読み出せることを確認する。
+        """
+        _, key_path = initialized_handler
+        handler_factory(stdin="JBSWY3DPEHPK3PXP\n").run(
+            ["add", "github", "--key", str(key_path), "--stdin"]
+        )
+        old_key = key_path.read_bytes()
+        previous_path = Path(f"{key_path}.1")
+        previous_path.write_bytes(b"\x01" * 32)
+        [storage_path] = tmp_path.rglob("*.enc")
+        storage_before = storage_path.read_bytes()
+        stderr.truncate(0)
+        stderr.seek(0)
+        generated = self._capture_generated_keys(monkeypatch)
+
+        with monkeypatch.context() as patch:
+            self._tamper_after_placement(patch, replacement)
+            exit_code = handler_factory().run(
+                ["rekey", "--key", str(key_path), "-l", language]
+            )
+
+        assert exit_code == 1
+        assert storage_path.read_bytes() == storage_before
+        assert previous_path.read_bytes() == old_key
+        assert Path(f"{key_path}.2").read_bytes() == b"\x01" * 32
+        catalog = EN_CATALOG if language == "en" else JA_CATALOG
+        output = stderr.getvalue()
+        assert (
+            catalog[MsgKey.REKEY_KEY_FILE_MISMATCH].format(
+                path=key_path, previous_path=previous_path
+            )
+            in output
+        )
+        for key in (*generated, old_key, self.ATTACKER_KEY):
+            assert key.hex() not in output
+            assert repr(key) not in output
+
+        stdout.truncate(0)
+        stdout.seek(0)
+        assert handler_factory().run(["list", "--key", str(previous_path)]) == 0
+        assert "github" in stdout.getvalue()
 
 
 class TestShortKeyOption:

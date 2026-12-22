@@ -26,9 +26,6 @@ It physically separates the master key from encrypted data, ensures plaintext se
 - **Tamper-resistant native binaries**: distributed binaries are built with **Nuitka**, which transpiles the Python source into C-equivalent code and compiles it to native machine code, rather than bundling Python bytecode the way PyInstaller does. This makes recovering the original source with a typical Python bytecode decompiler impractical, giving the binary real tamper resistance.
 - **Microsoft Store & winget official distribution**: Ships as a Store-signed MSIX package that eliminates Windows 11 Smart App Control (SAC) and SmartScreen unsigned binary warnings. Integrated with Windows execution aliases (`AppExecutionAlias`), making the `vtotp` command globally available from any terminal immediately after installation without manual `PATH` setup.
 
-  > **Note**
-  > Currently undergoing Microsoft Store submission. Installation via winget and the Microsoft Store will become available once certified.
-
 ---
 
 ## Requirements
@@ -130,9 +127,17 @@ When prompted, provide the key's output path (e.g. `"C:\Users\<user>\OneDrive\Pe
 ```powershell
 # Specify the output path and language directly as arguments (-k/--key, -l/--lang; no prompts)
 vtotp init --key "C:\Users\<user>\OneDrive\Personal Vault\master.key" -l ja
-vtotp init -k "D:\USB\master.key" -l en
+vtotp init -k "C:\Users\<user>\.vtotp\master.key" -l en
 
 ```
+
+<!-- Note -->
+> **Note**: Recommended key file storage location\
+> Store your master key file in a secure location dedicated to the executing user (such as a private user directory or OneDrive Personal Vault).
+
+<!-- Warning -->
+> **Warning (Storing on removable media such as FAT32 / exFAT)**\
+> FAT32 and exFAT do not preserve OS-level file permissions (Windows DACLs or POSIX permissions). On Windows, because applying and verifying a protected DACL is mandatory, `init` and `rekey` cannot create key files directly on non-ACL filesystems such as FAT32 or exFAT — generate the key file on an NTFS or ReFS directory first, then copy it to the removable media and reference it via `--key` or `VTOTP_KEY_PATH`. Always combine removable media storage with physical security and/or volume encryption (such as BitLocker).
 
 ### 2. Register a service (`add`)
 
@@ -292,6 +297,22 @@ Check the current configuration at any time with:
 vtotp config
 
 ```
+
+---
+
+## Security and Key Management Guidelines
+
+### OS-Specific Access Control Models
+
+When creating or rotating key files (`init` / `rekey`), vtotp applies user-exclusive access controls tailored to each OS's permission model. Windows DACLs and Linux/macOS POSIX file permissions are distinct mechanisms and are handled separately rather than treated as a single cross-platform model:
+
+- **Windows (Protected DACL at creation + pre-write verification)**:
+  - Uses the Win32 `CreateFileW` API with SDDL to apply a protected DACL **at file creation time**, blocking permission inheritance from the parent folder and restricting access to the current user (eliminating the race window between file creation and ACL assignment).
+  - Performs an additional defense-in-depth DACL verification on the opened file handle before writing key bytes (confirming `SE_DACL_PROTECTED` and checking against an allowlist).
+  - *Note*: Other processes running under the same user account, as well as privileged system/session principals (`SYSTEM`, `Administrators`, `OWNER RIGHTS`, and the current logon session SID), are not blocked by Windows DACLs.
+- **Linux / macOS (POSIX file permissions)**:
+  - Creates temporary files exclusively via `tempfile.mkstemp` and restricts permissions with `chmod 0600` (owner read/write only).
+- **Removable media (FAT32 / exFAT, etc.)**: On Windows, `init` and `rekey` cannot create keys directly on non-ACL filesystems such as FAT32 or exFAT because protected DACL creation and verification are mandatory. However, to keep portable workflows working, vtotp does not verify or enforce file permissions during normal key reads, so a key file generated on NTFS / ReFS and copied to removable media can be used normally (physical security and/or volume encryption is recommended).
 
 ---
 

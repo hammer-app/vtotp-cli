@@ -33,6 +33,7 @@ vtotp/
 │       ├── core/
 │       │   ├── __init__.py
 │       │   ├── key_manager.py
+│       │   ├── windows_key_file.py
 │       │   ├── secure_storage.py
 │       │   ├── totp_generator.py
 │       │   ├── config_manager.py
@@ -237,11 +238,7 @@ class CommandParseError(TotpCliError):
 
 ```python
 class KeyManager:
-    def __init__(
-        self,
-        file_system: FileSystem,
-        path_resolver: PathResolver,
-    ) -> None:
+    def __init__(self, on_cleanup_failure: Callable[[Path], None] | None = None) -> None:
         ...
 
     def generate_key(self) -> bytes:
@@ -250,6 +247,10 @@ class KeyManager:
 
     def create_key_file(self, path: Path, key: bytes | None = None) -> None:
         """鍵を生成または受け取り、安全に一時保存して指定パスへ配置する"""
+        ...
+
+    def stored_key_matches(self, path: Path, expected_key: bytes) -> bool:
+        """配置済みの鍵ファイルが expected_key と一致するかを返す"""
         ...
 
     def rotate_key_file(self, path: Path, new_key: bytes) -> Path:
@@ -300,72 +301,125 @@ class KeyManager:
         ...
 
     def set_private_permissions(self, path: Path) -> None:
-        """鍵ファイルを実行ユーザーだけが読み書きできる状態にする"""
+        """Unix系の一時鍵ファイルにchmod 0600を適用する"""
         ...
 
-    def verify_windows_dacl(self, path: Path) -> None:
+    def verify_windows_dacl(self, handle: int, path: Path) -> None:
         """
-        Windowsで対象ファイルのDACLを検査し、許可リスト外のアカウントへの
-        明示的な許可ACEが存在する場合はKeyStorageErrorを送出する
+        Windowsで作成済みハンドルのDACLを検査し、検証不能または許可リスト外の
+        許可ACEがある場合はKeyStorageErrorを送出する。DACL検査にはhandleを用い、
+        pathは失敗時に表示するコンテキストとしてのみ用いる。
         """
         ...
 ```
+
+`on_cleanup_failure` は KeyManager 自身が作成した一時ファイルまたは最古世代の
+退避ファイルを削除できなかった場合、その残存パスを受け取る任意の通知コールバック
+である。OS エラー詳細や鍵の内容は渡さない。省略した場合は通知しない。
+通知は後片付け処理の副作用であり、コールバック自体の失敗も内部で抑制して
+呼び出し元へ送出しない。これにより、stderr 切断等で警告出力に失敗しても、
+保存処理で先に発生した元のエラーをマスクせず、`rekey` の新鍵配置成功後に必要な
+暗号化データ再暗号化を中断しない。
+
+Windows 固有処理は `src/vtotp/core/windows_key_file.py` に分離し、鍵保存の Windows
+分岐内で遅延インポートする。Win32 API、SID / SDDL / DACL、`msvcrt` は同モジュール内に
+閉じ込め、非 Windows 環境ではモジュールの読み込み・評価を発生させない。
 
 ### 鍵ファイル保存とパーミッション制御
 
 鍵の新規作成・更新は、既存ファイルを直接開かず、対象パスと同じディレクトリに
 一時ファイルを作成してから `os.replace` で配置する。`create_key_file` と
-`rotate_key_file` は次の共通フローを使用する。
+`rotate_key_file` は OS 固有の一時ファイル生成処理を呼び出す共通フローを使用する。
+生成処理は、アクセス権設定と必要な検証が完了したファイルディスクリプタとそのパスを返し、
+失敗時は自身が取得した資源を解放する。共通処理は Win32 ハンドルや SID を扱わない。
 
 ```text
 1. 親ディレクトリを作成または検証する。
-2. 予測困難な名前の一時ファイルを同一ディレクトリに排他的に作成する。
-3. 一時ファイルに実行ユーザー専用のパーミッション/ACLを設定する。
-4. Windowsでは、icacls適用完了後にDACL許可リスト再検証を実行する。
-   許可リスト外の許可ACEを検出した場合は一時ファイルを削除して中断する。
-5. 鍵を書き込み、flushおよびfsyncを実行する。
-6. 32バイトであることを検証し、`os.replace(temp_path, path)` で原子的に配置する。
-7. 成功時も失敗時も、一時ファイルが残っていれば削除する。
+2. OS 固有処理で予測困難な名前の一時ファイルを同一ディレクトリに排他的に作成する。
+   Unix系はmkstempとchmod 0600、Windowsは生成時の保護DACLと書き込み前の再検証を行う。
+3. 共通処理でファイルディスクリプタから書き込み用ファイルを構築し、鍵を書き込み、
+   flushおよびfsyncを実行して閉じる。
+4. 32バイトであることを検証し、`os.replace(temp_path, path)` で原子的に配置する。
+5. 配置後に `stored_key_matches(path, key)` を実行し、比較できない場合を含めて
+   配置済みファイルの内容とメモリ上の鍵が一致しなければ、以降の暗号化を開始せず
+   `KEY_FILE_MISMATCH` または `REKEY_KEY_FILE_MISMATCH` に対応する
+   `KeyStorageError`（終了コード1）で中断する。
+6. 一致を確認できた場合は、以降の暗号化処理にファイルを読み直した値ではなく、
+   配置時に保持したメモリ上の鍵を使う。
+7. 成功時も失敗時も、自身が作成した一時ファイルが残っていれば削除する。
 ```
 
-`set_private_permissions` は外部依存パッケージを使用せず、OSごとに次の標準機能を
-使う。権限設定は鍵のバイト列を書き込む前に行う。
+鍵ファイル保存先ディレクトリは、実行ユーザー、SYSTEM、Administrators 等の許可
+された管理主体を除き、一般ユーザーや無関係なプロセスがエントリの作成・削除・
+改名を行えないことを前提とする。Windows ではこのディレクトリ前提を満たさない場合、
+親フォルダの権限検査が別 Issue として切り分けられている間も、ACL 非対応媒体では
+ファイル保護の保証を行えないため鍵の直接生成を拒否または運用上サポート対象外とする。
+Linux / macOS の ACL 非対応・外部メディアでも同様に、ディレクトリへ所有者以外の
+エントリ操作権限が残る場合は安全な保存先とはみなさない。親ディレクトリ権限の
+機械的検査とディレクトリ ACL の強制は本 Issue の範囲外であり、別 Issueで扱う。
 
-- **Unix系:** `os.chmod(path, 0o600)` を実行する。所有者以外の読み取り・書き込みを
-    許可しない。
-- **Windows:** `subprocess.run` で標準コマンド `icacls` を呼び出し、継承を無効化して
-    現在のユーザーへ明示的な読み取り・書き込み・削除権限だけを付与する。概念上の実行内容は
-    次の通りであり、実装では `shell=True` を使わず引数配列として渡す。
+外部依存パッケージは追加しない。OS 判定後に対応する生成処理のみを呼び出し、
+`ctypes` による Win32 DLL の読み込み、SID・DACL 処理および `msvcrt` の利用は
+Windows 固有処理内に閉じ込める。非 Windows 環境ではそれらを読み込み・評価しない。
+Unix系は従来どおり `tempfile.mkstemp` で排他作成し、書き込み前に
+`set_private_permissions` が `os.chmod(path, 0o600)` を実行する。
+同メソッドは Unix の権限設定に限定し、Windows では呼び出さない。Windows での
+`icacls.exe` のサブプロセス呼び出しと、作成後に ACL を設定する方式は廃止する。
 
-    ```text
-    <GetSystemDirectoryW()の戻り値>\icacls.exe <path> /inheritance:r /grant:r "*<現在のユーザーSID>:(R,W,D)"
-    ```
+### Windows の生成時 DACL と資源管理
 
-    `icacls.exe` のパスは `GetSystemDirectoryW` で取得した System32 の絶対パスから構成し、
-    `SystemRoot` 等の環境変数や PATH 検索には依存しない。ACL の付与先は環境変数や
-    `getpass.getuser()` から推測せず、`OpenProcessToken` と `GetTokenInformation(TokenUser)`
-    で取得したプロセストークンの真のユーザー SID を使用する。SID は `icacls` が受け付ける
-    `*S-1-...` 形式で引数配列に渡す。Win32 API の取得失敗も `KeyStorageError` として処理を
-    中断する。`subprocess.run(..., check=True, capture_output=True)` で終了コードを検査し、
-    標準出力・標準エラーには鍵の内容を含めず、失敗時のコマンド出力もユーザー向け例外へ
-    そのまま流さない。
+Windows 専用の生成処理は、標準ライブラリの `ctypes` で必要な Win32 API の引数型と
+戻り値型を定義し、次の順で実行する。
 
-  - `D`（削除）を含めるのは、親フォルダの権限が「変更」のみ（子の削除権限なし）の
-    環境で、`(R,W)` だけでは `os.replace` による配置・世代繰り上げ・一時ファイル
-    削除が拒否されるためである。付与先は実行ユーザーのみであり、排他性は変わらない。
-  - 親フォルダから継承可能な権限がない場合など、OSまたはトークンの既定 DACL から付与
-    される `SYSTEM`、`Administrators`、`OWNER RIGHTS` の ACE、および現在のログオン
-    セッションを表す Logon SID（`S-1-5-5-...`）の ACE は残存を許容する。これらは
-    Windows の管理・所有者・セッションに結び付くエントリであり、任意の一般ユーザーへ
-    アクセスを許可するものではない。これらの ACE を除く一般ユーザーのアクセスは遮断
-    されていなければならない。この残存許容範囲は後述の「Windows DACL 許可リスト
-    再検証」のホワイトリストと一致し、icacls 適用後に機械的に再検証する。
+1. `OpenProcessToken` / `GetTokenInformation(TokenUser)` で実行プロセスのユーザー SID
+   を取得し、`ConvertSidToStringSidW` で文字列化する。環境変数やユーザー名から推測しない。
+2. SID 文字列が `S-1-[0-9]+(?:-[0-9]+)+` に完全一致することを正規表現で検証してから、
+   例えば `D:P(A;;FA;;;<現在のユーザーSID>)` の SDDL を構築する。これにより SID
+   以外の文字列が SDDL に混入することを防ぐ。`P` は親からの DACL 継承を遮断し、
+   `FA` は当該ユーザーにフルアクセスを付与する。削除権限を含むため、親の子削除権限に
+   依存せず置換・世代繰り上げ・一時ファイル削除を行える。
+3. `ConvertStringSecurityDescriptorToSecurityDescriptorW` でセキュリティ記述子を
+   作成し、`SECURITY_ATTRIBUTES` の `lpSecurityDescriptor` に設定する。
+   `nLength` を構造体サイズに設定し、ハンドル継承は無効にする。
+4. 同一ディレクトリの予測困難な名前に対し `CreateFileW` の `CREATE_NEW` を使用し、
+   当該属性を渡して排他的に作成する。作成と保護 DACL の付与は同一操作であり、
+   保護前の読み取りハンドル取得期間を設けない。書き込み・DACL 読み取りに必要な
+   アクセスを要求し、`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` を指定する。
+   名前衝突（`ERROR_FILE_EXISTS` / `ERROR_ALREADY_EXISTS`）時のみ別のランダム名で
+   最大16回再試行し、衝突先の既存ファイルは削除しない。それ以外の失敗や上限到達時は
+   中断する。
+5. 作成直後、鍵を書き込む前に、開いた同一ファイルのハンドルで
+   `verify_windows_dacl(handle, path)` を実行する。DACL 検査はハンドルに対して行い、
+   `path` は `KeyStorageError` に設定する表示用コンテキストである。
+6. 検証後、`msvcrt.open_osfhandle` で Win32 ハンドルをファイルディスクリプタへ移譲し、
+   `create_protected_temp_file` は `(fd, temp_path)` を返す。以後 Win32 ハンドルは fd が
+   所有する。Windows 専用モジュールはファイルオブジェクトを生成しない。
+7. 共通処理の `KeyManager._open_writer(fd)` が `io.FileIO(fd, "wb")`、次に
+   `io.BufferedWriter(raw)` を段階的に生成する。各段階で所有者を一つにし、
+   `FileIO` 生成失敗時は fd を閉じ、バッファ生成失敗時は `raw` を閉じる。
+   成功時は `BufferedWriter` が所有し、共通の保存処理がファイルを閉じる。
 
-ACLまたは `chmod`、一時ファイル作成、書き込み、atomic replace のいずれかが失敗した
-場合は、既存の `pass` で握りつぶさない。`OSError`、`subprocess.CalledProcessError`
-等を秘密情報を含まない `KeyStorageError` へ変換して処理を中断する。一時ファイルの
-削除を `finally` で試み、削除自体にも失敗した場合は元のエラーを優先しつつ、ログには
-鍵の内容を出さない。保存完了前に失敗した場合、既存の正式な鍵ファイルは変更しない。
+セキュリティ記述子および SID 文字列等、Win32 が割り当てたメモリは各 API の契約に
+従い `LocalFree` で解放し、トークンハンドルも `CloseHandle` で閉じる。セキュリティ
+記述子は `CreateFileW` が戻った後に一度だけ解放する。ファイルハンドルは
+`open_osfhandle` 成功前は Windows 専用モジュールが `CloseHandle` で閉じる。
+成功後は fd 側へ所有権が移り、共通処理が `FileIO` / `BufferedWriter` の段階的構築と
+解放を担う。変換失敗時も二重解放やハンドル漏れを起こさない。
+
+SID取得、SDDL変換、作成、DACL再検証、`chmod`、書き込み、資源解放または
+atomic replace の失敗は握りつぶさず、秘密情報・Win32 エラー詳細を含まない
+`KeyStorageError`（終了コード 1）へ変換して中断する。例外チェーンやログにも元の
+OS / Win32 エラー詳細を露出しない。自身が作成した一時ファイルはハンドルを閉じて
+から `finally` で削除する。削除にも失敗した場合は元のエラーを優先しつつ、
+秘密情報や OS エラー詳細を含まない警告で残存を通知する。通知コールバックが
+例外を送出した場合もその例外は `_discard_temp_file` 内で抑制する。元の保存エラーを
+維持し、成功した新鍵配置後の退避ファイル削除で通知だけが失敗しても `rekey` の
+後続処理を継続する。保存完了前の失敗では既存の正式な鍵ファイルを変更せず、
+ローテーション中なら第12章の規則で復元する。
+
+鍵の配置先は、他ユーザーにファイル名の置換や DACL の変更を許さない、
+実行ユーザー専用ディレクトリを推奨する。同一ユーザーの別プロセスや許容された
+特権アカウントは DACL による遮断対象ではない。
 
 通常の `load_key` / `verify_key_file` の読み込み経路では、パーミッションやACLの検査を
 強制しない。FAT32 / exFAT のUSBメディアではUnixモードビットやWindows ACLが期待通り
@@ -373,23 +427,30 @@ ACLまたは `chmod`、一時ファイル作成、書き込み、atomic replace 
 形式だけを検証する。排他的なパーミッション設定は、鍵ファイルを生成・保存する処理
 に限定する。
 
-鍵の内容を例外メッセージ、ログ、サブプロセス出力へ含めない。
+鍵の内容を例外メッセージやログへ含めない。
 
 ### Windows DACL 許可リスト再検証
 
-`icacls` による ACL 設定は、権限の継承元やトークンの既定 DACL によって、実行
-ユーザー以外の明示的な許可 ACE が残存する場合がある。Issue #12 の受入条件である
-「作成後のファイル権限の再検証」を満たすため、Windows 環境では一時ファイルへの
-`icacls` 適用完了後、鍵バイト列の書き込み前に、DACL の許可リスト再検証を必須とする。
+`CreateFileW` にセキュリティ記述子と明示的 DACL を渡すと、SDDL に `P` がない場合でも
+Windows は作成したファイルの DACL を保護済みとして扱い、親フォルダの ACE を継承しない
+（Windows 実機で確認）。設計では意図を明確にするため SDDL に `P` も明示する。
+`GetSecurityDescriptorControl` による `SE_DACL_PROTECTED` 検査は、この Windows の挙動を
+確認する多層防御であり、未保護 DACL をフェイルクローズで拒否する。
 
-- **適用契機:** 一時ファイルへの `icacls` 適用完了後、鍵データの書き込み前に実行する。
-    再検証は一時ファイルに対して行う。`os.replace` は同一ファイルの ACL を保持した
-    まま移動するため、正式配置後の再検証は不要とする。
+- **適用契機:** `CreateFileW` の成功直後、鍵データの書き込み前に一時ファイルを
+    検証する。同一ディレクトリ内の `os.replace` で同じファイルを配置するため、
+    正式配置後の再検証は不要とする。
 - **実装方針:** 外部依存ライブラリを追加せず、標準ライブラリの `ctypes` から
-    `advapi32.dll` の Win32 API を呼び出して DACL を検査する。`GetNamedSecurityInfoW`
-    で `DACL_SECURITY_INFORMATION` を指定して DACL を取得し、`GetAce` で各 ACE を
+    `advapi32.dll` の Win32 API を呼び出して DACL を検査する。パスの差し替えによる
+    別ファイルの検証を避けるため、作成したハンドルを `GetSecurityInfo` に渡し、
+    `DACL_SECURITY_INFORMATION` を指定して DACL を取得する。`GetAce` で各 ACE を
     走査し、ACE の SID を `ConvertSidToStringSidW` で文字列化して許可リストと照合する。
-    現在のセッションの Logon SID は `GetTokenInformation(TokenGroups)` で取得した
+    取得した記述子は `LocalFree` で解放する。`GetSecurityDescriptorControl` により
+    `SE_DACL_PROTECTED` も確認する。明示的 DACL を持つ生成経路では Windows が
+    保護済みとして扱う想定だが、この確認はその実挙動を検出する追加のフェイルクローズ
+    防御であり、未保護 DACL を拒否する通常の生成時検証は多層防御として維持する。
+    現在のセッションの Logon SID は
+    `GetTokenInformation(TokenGroups)` で取得した
     グループ SID のうち `SE_GROUP_LOGON_ID` 属性を持つ SID から特定する。
     これらの Win32 API 呼び出しが失敗した場合も検証不能とみなし、`KeyStorageError`
     で処理を中断する。
@@ -401,8 +462,9 @@ ACLまたは `chmod`、一時ファイル作成、書き込み、atomic replace 
   - `OWNER RIGHTS`（`S-1-3-4`）
   - 現在のログオンセッション SID（プロセストークンの `TokenGroups` から取得した、
     現在のプロセスに紐づく Logon SID）
-- **検証ルール:** 上記許可リストに含まれないアカウントに対する明示的な許可 ACE
-    （`ACCESS_ALLOWED_ACE`）が 1 つでも存在する場合は、即座に `KeyStorageError`
+- **検証ルール:** 上記許可リストに含まれないアカウントに対する許可 ACE
+    （`ACCESS_ALLOWED_ACE`）が、継承属性の有無を問わず 1 つでも存在する場合は、
+    即座に `KeyStorageError`
     （終了コード 1）を送出し、一時ファイルを安全に削除して処理を中断する。既存の
     正式な鍵ファイルは変更しない。
 
@@ -412,6 +474,8 @@ ACLまたは `chmod`、一時ファイル作成、書き込み、atomic replace 
   - **NULL DACL の拒否:** セキュリティ記述子が DACL を保持しない（NULL DACL）
     場合は、全ユーザーにフルアクセスを許可する状態と同等であり検証不能であるため、
     `KeyStorageError` を送出して処理を中断する。
+  - **保護されていない DACL の拒否:** `SE_DACL_PROTECTED` がない場合は親からの
+    継承を遮断できないため、`KeyStorageError` を送出して処理を中断する。
   - **未解釈 ACE 種別の拒否:** SID のオフセットを安全に解釈できない ACE 種別
     （`ACCESS_ALLOWED_OBJECT_ACE` 等の OBJECT 形式を含む、本仕様で列挙しない
     許可 ACE 種別）が 1 つでも含まれる場合は、許可対象を確定できないため検証不能
@@ -464,17 +528,13 @@ class SecureStorage:
         """サービス情報を暗号化し、atomicに保存する"""
         ...
 
-    def prepare_rekey(
+    def rekey(
         self,
         path: Path,
         old_key: bytes,
         new_key: bytes,
-    ) -> Path:
-        """新鍵で再暗号化した一時ファイルを作成し、検証済みパスを返す"""
-        ...
-
-    def commit_rekey(self, path: Path, prepared_path: Path) -> None:
-        """検証済みの再暗号化データをatomicに正式ファイルへ置き換える"""
+    ) -> None:
+        """旧鍵で復号し、新鍵で再暗号化してatomicに正式ファイルへ置き換える"""
         ...
 
     def encrypt(
@@ -504,6 +564,17 @@ class SecureStorage:
 7. atomic renameで正式ファイルへ置き換える
 8. 一時ファイルを削除する
 ```
+
+`rekey` は現行実装では鍵の世代繰り上げ後に配置内容を照合し、照合成功時のみ
+`SecureStorage.rekey(path, old_key, new_key)` を呼び出す。`SecureStorage.rekey` は
+旧鍵で復号し、新鍵で再暗号化した一時ファイルを検証してから正式ファイルへ
+`os.replace` する。旧式の `prepare_rekey` / `commit_rekey` 分割インターフェースは
+現行実装の正規仕様ではない。
+
+鍵世代の更新はストレージ再暗号化に先行するため、再暗号化元の暗号化データが破損
+している等で `SecureStorage.rekey` が失敗した場合、鍵世代が進んだ状態で失敗し得る。
+この復旧手順（旧鍵世代からの復元等）は Issue #30 の対象とし、本設計では世代進行後の
+通常復旧を保証しない。
 
 ### セキュリティ要件
 
@@ -812,8 +883,11 @@ vtotp rm --force --key PATH github
 秘密情報を含まない `KeyStorageError` で中断する。
 
 最終配置（新鍵の `os.replace`）が成功した場合にのみ、退避ファイル
-`<key_path>.3.<hex>.old` を削除する。削除に失敗した場合は例外を送出せず無視する。
-この方式により、最終配置が失敗した場合でも既存の最古世代 `.3` の消失を防ぐ。
+`<key_path>.3.<hex>.old` を削除する。削除に失敗した場合は例外を送出せず、可能なら
+残存パスだけを `on_cleanup_failure` で通知する。通知コールバック自体の失敗も
+抑制するため、成功した新鍵配置を取り消さず、呼び出し元による暗号化データの
+再暗号化を継続する。この方式により、最終配置が失敗した場合でも既存の最古世代
+`.3` の消失を防ぎ、配置成功後の補助的な通知失敗で処理全体を不整合にしない。
 
 `<key_path>.3` が存在する場合は、最初に次の警告を表示する。専用の強制オプションは設けない。
 
@@ -989,12 +1063,22 @@ CliHandler
     -> KeyManager.check_existing_key(key_output_path)
     -> CliHandler.confirm_existing_key_warning()  # 既存の場合のみ、第1警告
     -> CliHandler.confirm_decryption_loss_warning()  # 既存の場合のみ、第2警告
-    -> KeyManager.create_key_file(key_output_path)
-    -> SecureStorage.initialize()
+    -> KeyManager.generate_key()
+    -> KeyManager.create_key_file(key_output_path, new_key)
+    -> KeyManager.stored_key_matches(key_output_path, new_key)
+    -> SecureStorage.initialize(storage_path, new_key)  # 照合成功時のみ
     -> ConfigManager.save_key_path(config_path, key_output_path)
 ```
 
-`init` では `config.json` の `key_path` だけを更新する。暗号化データの保存先は `config.json` の `storage_path`、または未指定時の既定値（設定ファイルと同じディレクトリの `vtotp-secrets.enc`）を使用し、初期化時に既存の暗号化データを復号しない。
+`init`では、メモリ上で生成した `new_key` を配置し、配置後に
+`stored_key_matches(key_output_path, new_key)` を実行する。照合が失敗または読み取り
+不能の場合は `KEY_FILE_MISMATCH` を伴う `KeyStorageError`（終了コード1）で中断し、
+ストレージの初期化と `config.json` の保存は行わない。以降の暗号化にはファイルを
+読み直さず、メモリ上の `new_key` を使用する。照合成功時だけ
+`SecureStorage.initialize(storage_path, new_key)` を実行し、最後に `config.json` の
+`key_path` だけを更新する。暗号化データの保存先は `config.json` の `storage_path`、
+または未指定時の既定値（設定ファイルと同じディレクトリの `vtotp-secrets.enc`）を使用し、
+初期化時に既存の暗号化データを復号しない。
 
 ### rekey
 
@@ -1004,13 +1088,22 @@ CliHandler
     -> ConfigManager.resolve(cli_key_path, cli_storage_path)
     -> KeyManager.load_key(target_key_path)
     -> KeyManager.generate_key()
-    -> SecureStorage.prepare_rekey(storage_path, old_key, new_key)
     -> CliHandler.confirm_rotation_limit_warning(target_key_path)  # .3が存在する場合のみ
     -> KeyManager.rotate_key_file(target_key_path, new_key)
-    -> SecureStorage.commit_rekey(storage_path, prepared_path)
+    -> KeyManager.stored_key_matches(target_key_path, new_key)
+    -> SecureStorage.rekey(storage_path, old_key, new_key)  # 照合成功時のみ
 ```
 
-`rekey`では、まず対象世代と上限到達の有無を確認する。上限警告に続行応答が得られた場合、旧鍵でデータを復号して新鍵で暗号化した一時ファイルを作成・検証し、その後に鍵ファイルを世代番号付きで繰り上げ、新鍵を `<key_path>` へ配置し、暗号化データをatomicに置き換える。警告への明示的な続行応答がない場合は開始前に中止する。暗号化済みシークレットデータにはローテーション用の `.1`、`.2`、`.3` を作成しない。`rekey`完了後も `config.json` は変更しない。
+`rekey`では、まず対象世代と上限到達の有無を確認する。上限警告に続行応答が得られた場合、
+鍵ファイルを世代番号付きで繰り上げ、新鍵を `<key_path>`へ配置し、配置後に
+`stored_key_matches(target_key_path, new_key)` を実行する。照合失敗時は
+`REKEY_KEY_FILE_MISMATCH` を伴う `KeyStorageError`（終了コード1）で中断し、
+`SecureStorage.rekey` を呼ばず、暗号化データを再暗号化しない。
+世代繰り上げは戻さず、旧鍵は通常 `<key_path>.1` に保持する。
+警告への明示的な続行応答がない場合は開始前に中止する。暗号化済みシークレットデータには
+ローテーション用の `.1`、`.2`、`.3` を作成しない。照合成功時だけメモリ上の旧鍵と新鍵を
+使って `SecureStorage.rekey` を実行し、暗号化データをatomicに置き換える。
+`rekey`完了後も `config.json` は変更しない。
 
 ### config
 
@@ -1050,7 +1143,30 @@ CliHandler
 ```text
 - 32バイト鍵が生成される
 - 不正サイズの鍵を拒否する
-- 許可リスト外の許可ACEを持つDACLをWindows再検証で拒否する
+- Windows生成処理が現在のユーザーSIDを含む保護SDDLを変換し、SECURITY_ATTRIBUTESと
+  CREATE_NEWをCreateFileWに渡す。生成・DACL再検証・書き込みの順序を検証する
+- 名前衝突時だけ有限回再試行し、衝突先を削除しない
+- 許可リストの各SIDを許容し、許可リスト外の許可ACE、NULL DACL、保護されていないDACL、
+  未解釈の許可ACE、Win32 API取得失敗を拒否する。拒否ACEはスキップする
+- SID取得・SDDL変換・CreateFileW・DACL再検証・ハンドル変換の各失敗を注入し、
+  書き込み・正式配置を行わず、所有する資源を一度だけ解放し一時ファイルを削除する
+- `_open_writer` の `FileIO` / `BufferedWriter` 各構築失敗で、その時点の所有者が fd または
+  raw ファイルを一度だけ閉じる
+- 配置後の鍵照合で、正常一致、読み取り不能、通常ファイル以外、31/33バイト、
+  FIFO・巨大ファイルを安全に判定すること。照合後の暗号化にはメモリ上の鍵を使う
+- initで配置後照合が不一致の場合、ストレージとconfig.jsonを作成せず終了コード1とする
+- rekeyで配置後照合が不一致の場合、再暗号化せず鍵世代を巻き戻さず、旧鍵の
+  `<key_path>.1`を保持して終了コード1とする
+- 差し替え注入テストでは、配置後の置換を意図的に再現し、init/rekey双方で後続の
+ ストレージ初期化・再暗号化が実行されないことを検証する
+- 削除失敗時に通知コールバックへ残存パスだけを渡し、コールバック自体が例外を送出しても
+  元の成功・失敗結果を変えない。新鍵配置後の `rekey` では後続の再暗号化を継続し、
+  失敗時は元の `KeyStorageError` と終了コード1を維持する
+- 非WindowsではWin32 DLL・msvcrtを読み込みも評価もせず、mkstempとchmod 0600を使う
+- Windows実機で親フォルダに Everyone の継承可能 ACE を設定して鍵を生成し、書き込み前の
+  一時ファイル、正式配置後の鍵、および世代ファイルの DACL が保護されていることを確認する
+- Windows実機で鍵に CR / LF / ^Z を含むバイナリデータを使い、生成・保存・再読み込みで
+  バイト列が変化しないことを確認する
 - 暗号化と復号で元データが復元される
 - 改ざんされた暗号文を拒否する
 - サービスの追加・更新・削除が機能する
@@ -1078,10 +1194,20 @@ CliHandler
 - rekey後の暗号化データにローテーション用の`.1`ファイルを作成しない
 - 旧鍵ではrekey後の暗号化データを復号できない
 - `--key`指定時は対象パスだけが更新され、config.jsonが変更されない
+- init/rekeyの配置後照合で差し替えを注入した場合、それぞれストレージ初期化・再暗号化を
+  実行せず、対応する不一致メッセージと終了コード1を返す
+- rekeyの照合不一致時は`.1`に旧鍵を保持し、世代を巻き戻さない
+- Linux / macOSで一時・最終鍵ファイルの0600、init/rekey、原子配置と失敗時の後片付けを検証する
 - 鍵ファイルがない場合の終了コード
 - 暗号化ファイルが破損した場合の終了コード
 - Windows形式のパスを扱える
 ```
+
+偽 Win32 層を用いる単体テストは OS を問わず生成フロー、エラー処理、資源所有権を検証する。
+Windows 実機テストは Windows 専用の実装済みテストとして実行し、Linux 等ではスキップする。
+別ユーザーの非特権トークンによる読み取り拒否テストは現行テストスイートには含まれない。
+今後追加する場合は別ユーザーの資格情報を用意できる専用環境で実施し、実施環境がない場合は
+未実施として扱う。偽 Win32 層の結果を当該実機テストの代替・成功とはみなさない。
 
 ## 17. セキュリティ上の留意点
 
@@ -1106,6 +1232,10 @@ CliHandler
 - 暗号化ファイルには認証付き暗号を使用する。
 
 - ファイル保存は一時ファイルとatomic renameを利用する。
+
+- 鍵保存先ディレクトリでは無関係な主体のエントリ作成・削除・改名を許さず、ACL非対応媒体
+  では直接生成をサポートしない。親ディレクトリ権限検査は別 Issue、配置後照合では
+  メモリ上の鍵を以降の暗号化に使用し、不一致時は初期化・再暗号化を開始しない。
 
 - サービス名は空文字、パス区切り、制御文字を拒否する。
 
@@ -1340,6 +1470,9 @@ class MsgKey(StrEnum):
     COMMAND_PARSE_ERROR = "command_parse_error"
     SECRET_ARG_DEPRECATED = "secret_arg_deprecated"
     STDIN_OPTION_REQUIRED = "stdin_option_required"
+    KEY_TEMP_FILE_LEFTOVER = "key_temp_file_leftover"
+    KEY_FILE_MISMATCH = "key_file_mismatch"
+    REKEY_KEY_FILE_MISMATCH = "rekey_key_file_mismatch"
     CONFIG_SUMMARY = "config_summary"
     CONFIG_LANGUAGE_UPDATED = "config_language_updated"
 
@@ -1349,11 +1482,17 @@ EN_CATALOG: Catalog = {
     # 他のメッセージキーは省略
     MsgKey.SECRET_ARG_DEPRECATED: "The --secret/-s option has been removed for security. Use interactive prompt or --stdin.",
     MsgKey.STDIN_OPTION_REQUIRED: "Standard input is not a terminal. Use --stdin to pass secrets via pipe or redirect.",
+    MsgKey.KEY_TEMP_FILE_LEFTOVER: "Could not remove a temporary key file. Delete it manually: {path}",
+    MsgKey.KEY_FILE_MISMATCH: "The saved key file does not match the generated key. Encrypted storage was not initialized: {path}",
+    MsgKey.REKEY_KEY_FILE_MISMATCH: "The saved key file does not match the new key. The data was not re-encrypted; the previous key remains at: {previous_path}",
 }
 JA_CATALOG: Catalog = {
     # 他のメッセージキーは省略
     MsgKey.SECRET_ARG_DEPRECATED: "--secret/-s オプションはセキュリティのため廃止されました。対話入力または --stdin を使用してください。",
     MsgKey.STDIN_OPTION_REQUIRED: "標準入力がターミナルではありません。パイプやリダイレクトでシークレットを渡す場合は --stdin を指定してください。",
+    MsgKey.KEY_TEMP_FILE_LEFTOVER: "一時鍵ファイルを削除できませんでした。手動で削除してください: {path}",
+    MsgKey.KEY_FILE_MISMATCH: "保存した鍵ファイルの内容が、生成した鍵と一致しません。暗号化データは初期化していません: {path}",
+    MsgKey.REKEY_KEY_FILE_MISMATCH: "保存した鍵ファイルの内容が、新しい鍵と一致しません。データは再暗号化しておらず、以前の鍵は次に残っています: {previous_path}",
 }
 SUPPORTED_LANGUAGES = ("en", "ja")
 ```
@@ -1390,6 +1529,13 @@ SUPPORTED_LANGUAGES = ("en", "ja")
 表示しない。秘密情報（鍵バイト列、シークレット、暗号文、復号JSON）はコンテキストへ
 渡さず、パス名・サービス名も必要な場合だけ含める。OS例外の生メッセージも表示せず、
 対応する `MsgKey` と安全なパス表示へ変換する。
+
+鍵一時ファイル（最古世代の退避ファイルを含む）の削除に失敗した場合、`KeyManager` は
+任意の `on_cleanup_failure(path)` コールバックへ残存パスのみを渡す。`CliHandler` は
+`MsgKey.KEY_TEMP_FILE_LEFTOVER` の警告を stderr に表示し、利用者へ手動削除を案内する。
+表示するコンテキストは残存パスだけとし、鍵の内容や OS エラー詳細は含めない。
+コールバックまたは stderr への警告書き込みが失敗しても、通知例外は後片付け処理内で
+抑制し、先行するエラーや `rekey` の後続再暗号化処理を中断させない。
 
 ## 20. CLI構文と引数解析の正規仕様
 
@@ -1578,18 +1724,17 @@ checkout -> setup-python -> pip install -e ".[build]"
 パスの解決優先順位、AES-256-GCM、atomic保存、終了コード、Zero Leakage Ruleは既存章を
 引き続き適用する。
 
+鍵ファイル生成については第6章を正規仕様とし、Windows の `mkstemp` 後に
+`icacls` を適用する旧方式や Windows での `set_private_permissions` 呼び出しを
+採用しない。Unix系の `mkstemp` と `chmod 0600` は維持する。第16章の
+Windows 実機回帰テストと OS 非依存・Unix系回帰テストも併せて適用する。
+
 ## 25. MSIX パッケージング・ストア配布設計
 
-### 25.1 背景と目的
+### 25.1 目的
 
-Issue #31（v0.3.1）では、Windows SmartScreen の未署名警告および Windows 11 SAC
-（スマートアプリコントロール）による未署名実行ブロックを根本的に回避するため、
-Microsoft Store 経由の MSIX パッケージ配布へ対応する（要件: REQUIREMENTS.md 4.4-7）。
-開発者自身による商用コード署名証明書（EV/OV）の調達・管理は行わず、Microsoft Store の
-提出・審査プロセスによる自動コード署名（ストア自動署名）を利用する。MSIX 版は Nuitka の
-Standalone 成果物をパッケージ化したものであり、実行時の自己展開オーバーヘッドがなく、
-起動速度と配布信頼性を両立する Windows 推奨形態とする。あわせて winget 経由の導入経路も
-ストア配布と連動して提供する。
+Windows SmartScreen による未署名警告および Windows 11 SAC（スマートアプリコントロール）による未署名実行ブロックを根本的に回避するため、Microsoft Store 経由の MSIX パッケージ配布に対応する（要件: REQUIREMENTS.md 4.4-7）。
+開発者自身による商用コード署名証明書（EV/OV）の調達・管理は行わず、Microsoft Store の提出・審査プロセスによる自動コード署名（ストア自動署名）を利用する。MSIX 版は Nuitka の Standalone 成果物をパッケージ化したものであり、実行時の自己展開オーバーヘッドがなく、起動速度と配布信頼性を両立する Windows 推奨形態とする。あわせて winget 経由の導入経路もストア配布と連動して提供する。
 
 ### 25.2 MSIX パッケージレイアウト
 

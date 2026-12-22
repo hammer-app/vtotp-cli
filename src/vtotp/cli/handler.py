@@ -29,6 +29,7 @@ from vtotp.domain.exceptions import (
     CommandParseError,
     InvalidSecretError,
     KeyNotFoundError,
+    KeyStorageError,
     TotpCliError,
 )
 from vtotp.domain.models import SecretRecord
@@ -208,7 +209,11 @@ class CliHandler:
         config.jsonパス）が使用される。テストからはこれらを注入して
         ふるまいを検証できる。
         """
-        self._key_manager = key_manager if key_manager is not None else KeyManager()
+        self._key_manager = (
+            key_manager
+            if key_manager is not None
+            else KeyManager(on_cleanup_failure=self._warn_key_temp_file_leftover)
+        )
         self._secure_storage = (
             secure_storage if secure_storage is not None else SecureStorage()
         )
@@ -682,6 +687,19 @@ class CliHandler:
             raise InvalidSecretError(MsgKey.SECRET_EMPTY)
         return secret
 
+    def _warn_key_temp_file_leftover(self, path: Path) -> None:
+        """鍵の一時ファイル（退避ファイルを含む）が削除できず残存したことを警告する。
+
+        `KeyManager` の `on_cleanup_failure` として呼び出される。残存した
+        パスだけを stderr へ示し、OS のエラー詳細や鍵の内容は出力しない。
+        """
+        formatter.write_warning(
+            MsgKey.KEY_TEMP_FILE_LEFTOVER,
+            self._current_language,
+            stream=self._stderr,
+            path=str(path),
+        )
+
     def _confirm_existing_key_warning(self, path: Path) -> bool:
         """`init` の第1警告：既存鍵ファイルの上書き確認。"""
         return self._confirm(MsgKey.INIT_KEY_EXISTS_WARNING, path=str(path))
@@ -718,8 +736,14 @@ class CliHandler:
             if not self._confirm_decryption_loss_warning():
                 self._cancel()
 
-        self._key_manager.create_key_file(key_output_path)
-        new_key = self._key_manager.load_key(key_output_path)
+        # 配置後のファイルを読み直した値は使わない。作成直後に差し替えられた鍵で
+        # ストレージを初期化すると、以降の利用でも検知できなくなるためである。
+        new_key = self._key_manager.generate_key()
+        self._key_manager.create_key_file(key_output_path, new_key)
+        if not self._key_manager.stored_key_matches(key_output_path, new_key):
+            raise KeyStorageError(
+                MsgKey.KEY_FILE_MISMATCH, context={"path": str(key_output_path)}
+            )
 
         storage_path = self._resolve_storage_path(None)
         self._secure_storage.initialize(storage_path, new_key)
@@ -860,6 +884,16 @@ class CliHandler:
                 self._cancel()
 
         self._key_manager.rotate_key_file(key_path, new_key)
+        # 新鍵がファイルに残っていないまま再暗号化すると、データを復号できなくなる。
+        # 旧鍵（`<key_path>.1`）とデータの対応を保つため、世代の巻き戻しもしない。
+        if not self._key_manager.stored_key_matches(key_path, new_key):
+            raise KeyStorageError(
+                MsgKey.REKEY_KEY_FILE_MISMATCH,
+                context={
+                    "path": str(key_path),
+                    "previous_path": str(rotated_paths[0]),
+                },
+            )
         self._secure_storage.rekey(storage_path, old_key, new_key)
 
         formatter.write_info(
