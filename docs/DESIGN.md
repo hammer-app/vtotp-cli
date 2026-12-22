@@ -249,6 +249,10 @@ class KeyManager:
         """鍵を生成または受け取り、安全に一時保存して指定パスへ配置する"""
         ...
 
+    def stored_key_matches(self, path: Path, expected_key: bytes) -> bool:
+        """配置済みの鍵ファイルが expected_key と一致するかを返す"""
+        ...
+
     def rotate_key_file(self, path: Path, new_key: bytes) -> Path:
         """
         既存の最古世代 `<key_path>.3` を同一ディレクトリ内の一時退避ファイル
@@ -336,8 +340,23 @@ Windows 固有処理は `src/vtotp/core/windows_key_file.py` に分離し、鍵�
 3. 共通処理でファイルディスクリプタから書き込み用ファイルを構築し、鍵を書き込み、
    flushおよびfsyncを実行して閉じる。
 4. 32バイトであることを検証し、`os.replace(temp_path, path)` で原子的に配置する。
-5. 成功時も失敗時も、自身が作成した一時ファイルが残っていれば削除する。
+5. 配置後に `stored_key_matches(path, key)` を実行し、比較できない場合を含めて
+   配置済みファイルの内容とメモリ上の鍵が一致しなければ、以降の暗号化を開始せず
+   `KEY_FILE_MISMATCH` または `REKEY_KEY_FILE_MISMATCH` に対応する
+   `KeyStorageError`（終了コード1）で中断する。
+6. 一致を確認できた場合は、以降の暗号化処理にファイルを読み直した値ではなく、
+   配置時に保持したメモリ上の鍵を使う。
+7. 成功時も失敗時も、自身が作成した一時ファイルが残っていれば削除する。
 ```
+
+鍵ファイル保存先ディレクトリは、実行ユーザー、SYSTEM、Administrators 等の許可
+された管理主体を除き、一般ユーザーや無関係なプロセスがエントリの作成・削除・
+改名を行えないことを前提とする。Windows ではこのディレクトリ前提を満たさない場合、
+親フォルダの権限検査が別 Issue として切り分けられている間も、ACL 非対応媒体では
+ファイル保護の保証を行えないため鍵の直接生成を拒否または運用上サポート対象外とする。
+Linux / macOS の ACL 非対応・外部メディアでも同様に、ディレクトリへ所有者以外の
+エントリ操作権限が残る場合は安全な保存先とはみなさない。親ディレクトリ権限の
+機械的検査とディレクトリ ACL の強制は本 Issue の範囲外であり、別 Issueで扱う。
 
 外部依存パッケージは追加しない。OS 判定後に対応する生成処理のみを呼び出し、
 `ctypes` による Win32 DLL の読み込み、SID・DACL 処理および `msvcrt` の利用は
@@ -509,17 +528,13 @@ class SecureStorage:
         """サービス情報を暗号化し、atomicに保存する"""
         ...
 
-    def prepare_rekey(
+    def rekey(
         self,
         path: Path,
         old_key: bytes,
         new_key: bytes,
-    ) -> Path:
-        """新鍵で再暗号化した一時ファイルを作成し、検証済みパスを返す"""
-        ...
-
-    def commit_rekey(self, path: Path, prepared_path: Path) -> None:
-        """検証済みの再暗号化データをatomicに正式ファイルへ置き換える"""
+    ) -> None:
+        """旧鍵で復号し、新鍵で再暗号化してatomicに正式ファイルへ置き換える"""
         ...
 
     def encrypt(
@@ -549,6 +564,17 @@ class SecureStorage:
 7. atomic renameで正式ファイルへ置き換える
 8. 一時ファイルを削除する
 ```
+
+`rekey` は現行実装では鍵の世代繰り上げ後に配置内容を照合し、照合成功時のみ
+`SecureStorage.rekey(path, old_key, new_key)` を呼び出す。`SecureStorage.rekey` は
+旧鍵で復号し、新鍵で再暗号化した一時ファイルを検証してから正式ファイルへ
+`os.replace` する。旧式の `prepare_rekey` / `commit_rekey` 分割インターフェースは
+現行実装の正規仕様ではない。
+
+鍵世代の更新はストレージ再暗号化に先行するため、再暗号化元の暗号化データが破損
+している等で `SecureStorage.rekey` が失敗した場合、鍵世代が進んだ状態で失敗し得る。
+この復旧手順（旧鍵世代からの復元等）は Issue #30 の対象とし、本設計では世代進行後の
+通常復旧を保証しない。
 
 ### セキュリティ要件
 
@@ -1037,12 +1063,22 @@ CliHandler
     -> KeyManager.check_existing_key(key_output_path)
     -> CliHandler.confirm_existing_key_warning()  # 既存の場合のみ、第1警告
     -> CliHandler.confirm_decryption_loss_warning()  # 既存の場合のみ、第2警告
-    -> KeyManager.create_key_file(key_output_path)
-    -> SecureStorage.initialize()
+    -> KeyManager.generate_key()
+    -> KeyManager.create_key_file(key_output_path, new_key)
+    -> KeyManager.stored_key_matches(key_output_path, new_key)
+    -> SecureStorage.initialize(storage_path, new_key)  # 照合成功時のみ
     -> ConfigManager.save_key_path(config_path, key_output_path)
 ```
 
-`init` では `config.json` の `key_path` だけを更新する。暗号化データの保存先は `config.json` の `storage_path`、または未指定時の既定値（設定ファイルと同じディレクトリの `vtotp-secrets.enc`）を使用し、初期化時に既存の暗号化データを復号しない。
+`init`では、メモリ上で生成した `new_key` を配置し、配置後に
+`stored_key_matches(key_output_path, new_key)` を実行する。照合が失敗または読み取り
+不能の場合は `KEY_FILE_MISMATCH` を伴う `KeyStorageError`（終了コード1）で中断し、
+ストレージの初期化と `config.json` の保存は行わない。以降の暗号化にはファイルを
+読み直さず、メモリ上の `new_key` を使用する。照合成功時だけ
+`SecureStorage.initialize(storage_path, new_key)` を実行し、最後に `config.json` の
+`key_path` だけを更新する。暗号化データの保存先は `config.json` の `storage_path`、
+または未指定時の既定値（設定ファイルと同じディレクトリの `vtotp-secrets.enc`）を使用し、
+初期化時に既存の暗号化データを復号しない。
 
 ### rekey
 
@@ -1052,13 +1088,22 @@ CliHandler
     -> ConfigManager.resolve(cli_key_path, cli_storage_path)
     -> KeyManager.load_key(target_key_path)
     -> KeyManager.generate_key()
-    -> SecureStorage.prepare_rekey(storage_path, old_key, new_key)
     -> CliHandler.confirm_rotation_limit_warning(target_key_path)  # .3が存在する場合のみ
     -> KeyManager.rotate_key_file(target_key_path, new_key)
-    -> SecureStorage.commit_rekey(storage_path, prepared_path)
+    -> KeyManager.stored_key_matches(target_key_path, new_key)
+    -> SecureStorage.rekey(storage_path, old_key, new_key)  # 照合成功時のみ
 ```
 
-`rekey`では、まず対象世代と上限到達の有無を確認する。上限警告に続行応答が得られた場合、旧鍵でデータを復号して新鍵で暗号化した一時ファイルを作成・検証し、その後に鍵ファイルを世代番号付きで繰り上げ、新鍵を `<key_path>` へ配置し、暗号化データをatomicに置き換える。警告への明示的な続行応答がない場合は開始前に中止する。暗号化済みシークレットデータにはローテーション用の `.1`、`.2`、`.3` を作成しない。`rekey`完了後も `config.json` は変更しない。
+`rekey`では、まず対象世代と上限到達の有無を確認する。上限警告に続行応答が得られた場合、
+鍵ファイルを世代番号付きで繰り上げ、新鍵を `<key_path>`へ配置し、配置後に
+`stored_key_matches(target_key_path, new_key)` を実行する。照合失敗時は
+`REKEY_KEY_FILE_MISMATCH` を伴う `KeyStorageError`（終了コード1）で中断し、
+`SecureStorage.rekey` を呼ばず、暗号化データを再暗号化しない。
+世代繰り上げは戻さず、旧鍵は通常 `<key_path>.1` に保持する。
+警告への明示的な続行応答がない場合は開始前に中止する。暗号化済みシークレットデータには
+ローテーション用の `.1`、`.2`、`.3` を作成しない。照合成功時だけメモリ上の旧鍵と新鍵を
+使って `SecureStorage.rekey` を実行し、暗号化データをatomicに置き換える。
+`rekey`完了後も `config.json` は変更しない。
 
 ### config
 
@@ -1107,6 +1152,13 @@ CliHandler
   書き込み・正式配置を行わず、所有する資源を一度だけ解放し一時ファイルを削除する
 - `_open_writer` の `FileIO` / `BufferedWriter` 各構築失敗で、その時点の所有者が fd または
   raw ファイルを一度だけ閉じる
+- 配置後の鍵照合で、正常一致、読み取り不能、通常ファイル以外、31/33バイト、
+  FIFO・巨大ファイルを安全に判定すること。照合後の暗号化にはメモリ上の鍵を使う
+- initで配置後照合が不一致の場合、ストレージとconfig.jsonを作成せず終了コード1とする
+- rekeyで配置後照合が不一致の場合、再暗号化せず鍵世代を巻き戻さず、旧鍵の
+  `<key_path>.1`を保持して終了コード1とする
+- 差し替え注入テストでは、配置後の置換を意図的に再現し、init/rekey双方で後続の
+ ストレージ初期化・再暗号化が実行されないことを検証する
 - 削除失敗時に通知コールバックへ残存パスだけを渡し、コールバック自体が例外を送出しても
   元の成功・失敗結果を変えない。新鍵配置後の `rekey` では後続の再暗号化を継続し、
   失敗時は元の `KeyStorageError` と終了コード1を維持する
@@ -1142,6 +1194,9 @@ CliHandler
 - rekey後の暗号化データにローテーション用の`.1`ファイルを作成しない
 - 旧鍵ではrekey後の暗号化データを復号できない
 - `--key`指定時は対象パスだけが更新され、config.jsonが変更されない
+- init/rekeyの配置後照合で差し替えを注入した場合、それぞれストレージ初期化・再暗号化を
+  実行せず、対応する不一致メッセージと終了コード1を返す
+- rekeyの照合不一致時は`.1`に旧鍵を保持し、世代を巻き戻さない
 - Linux / macOSで一時・最終鍵ファイルの0600、init/rekey、原子配置と失敗時の後片付けを検証する
 - 鍵ファイルがない場合の終了コード
 - 暗号化ファイルが破損した場合の終了コード
@@ -1177,6 +1232,10 @@ Windows 実機テストは Windows 専用の実装済みテストとして実行
 - 暗号化ファイルには認証付き暗号を使用する。
 
 - ファイル保存は一時ファイルとatomic renameを利用する。
+
+- 鍵保存先ディレクトリでは無関係な主体のエントリ作成・削除・改名を許さず、ACL非対応媒体
+  では直接生成をサポートしない。親ディレクトリ権限検査は別 Issue、配置後照合では
+  メモリ上の鍵を以降の暗号化に使用し、不一致時は初期化・再暗号化を開始しない。
 
 - サービス名は空文字、パス区切り、制御文字を拒否する。
 
@@ -1412,6 +1471,8 @@ class MsgKey(StrEnum):
     SECRET_ARG_DEPRECATED = "secret_arg_deprecated"
     STDIN_OPTION_REQUIRED = "stdin_option_required"
     KEY_TEMP_FILE_LEFTOVER = "key_temp_file_leftover"
+    KEY_FILE_MISMATCH = "key_file_mismatch"
+    REKEY_KEY_FILE_MISMATCH = "rekey_key_file_mismatch"
     CONFIG_SUMMARY = "config_summary"
     CONFIG_LANGUAGE_UPDATED = "config_language_updated"
 
@@ -1422,12 +1483,16 @@ EN_CATALOG: Catalog = {
     MsgKey.SECRET_ARG_DEPRECATED: "The --secret/-s option has been removed for security. Use interactive prompt or --stdin.",
     MsgKey.STDIN_OPTION_REQUIRED: "Standard input is not a terminal. Use --stdin to pass secrets via pipe or redirect.",
     MsgKey.KEY_TEMP_FILE_LEFTOVER: "Could not remove a temporary key file. Delete it manually: {path}",
+    MsgKey.KEY_FILE_MISMATCH: "The saved key file does not match the generated key. Encrypted storage was not initialized: {path}",
+    MsgKey.REKEY_KEY_FILE_MISMATCH: "The saved key file does not match the new key. The data was not re-encrypted; the previous key remains at: {previous_path}",
 }
 JA_CATALOG: Catalog = {
     # 他のメッセージキーは省略
     MsgKey.SECRET_ARG_DEPRECATED: "--secret/-s オプションはセキュリティのため廃止されました。対話入力または --stdin を使用してください。",
     MsgKey.STDIN_OPTION_REQUIRED: "標準入力がターミナルではありません。パイプやリダイレクトでシークレットを渡す場合は --stdin を指定してください。",
     MsgKey.KEY_TEMP_FILE_LEFTOVER: "一時鍵ファイルを削除できませんでした。手動で削除してください: {path}",
+    MsgKey.KEY_FILE_MISMATCH: "保存した鍵ファイルの内容が、生成した鍵と一致しません。暗号化データは初期化していません: {path}",
+    MsgKey.REKEY_KEY_FILE_MISMATCH: "保存した鍵ファイルの内容が、新しい鍵と一致しません。データは再暗号化しておらず、以前の鍵は次に残っています: {previous_path}",
 }
 SUPPORTED_LANGUAGES = ("en", "ja")
 ```
